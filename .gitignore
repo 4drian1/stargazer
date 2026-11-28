@@ -333,3 +333,19 @@
 !/scripts/archive/release_audit/
 !/scripts/archive/release_audit/*.py
 /交接摘要.md
+
+# ── full_edition（完整版：规则引擎/工作台/MCP/钉钉机器人）──
+!/full_edition/
+!/full_edition/**
+/full_edition/**/__pycache__/
+/full_edition/**/*.pyc
+/full_edition/snapshot/
+/full_edition/snapshot_drill/
+/full_edition/run*/
+/full_edition/_tmp/
+/full_edition/_smoke/
+/full_edition/data/
+/full_edition/pkg_venv/
+/full_edition/import_dir/
+/full_edition/_freeze2_runs/
+/full_edition/_cutoff_runs/
