@@ -7,10 +7,7 @@
 *
 !.gitignore
 !README.md
-!开发路线.txt
 !交接摘要.md
-!refresh_and_score_local.bat
-!update.bat
 !.gitattributes
 
 # ── stargazer_desktop（桌面程序）──
@@ -35,19 +32,6 @@
 /stargazer_desktop/config.yaml
 !/stargazer_desktop/config.example.yaml
 
-# ── stargazer_plan（交易计划库 CLI/状态机）──
-!/stargazer_plan/
-!/stargazer_plan/*.py
-!/stargazer_plan/*.md
-!/stargazer_plan/plan_db/
-!/stargazer_plan/plan_db/*.py
-!/stargazer_plan/spec/
-!/stargazer_plan/spec/**
-/stargazer_plan/data/
-/stargazer_plan/__pycache__/
-/stargazer_plan/frozen_*.json
-/stargazer_plan/events_*.jsonl
-/stargazer_plan/*.log
 
 # ── corvus（信息采集）──
 !/corvus/
@@ -166,7 +150,6 @@
 
 # ── 路线 #18.46 发布：运行必需资产精确放行 ──
 # 纪律：逐文件/逐目录点名，禁止目录级整体放行数据；密钥/研究产物仍由上方全局兜底排除。
-# 依据：release_audit_v1/A1_required_assets.md（冻结指纹清单要求的模型+小资产）
 
 # stargazer_desktop 子包（spec hiddenimports 依赖 tools.*/strategy.*）
 !/stargazer_desktop/tools/
@@ -235,10 +218,6 @@
 !/stargazer_desktop/candidate_rule_audit_20261022/replay_a_combined_v1.py
 
 # 发布核查产物（#18.46）
-!/release_audit_v1/
-!/release_audit_v1/*.md
-!/release_audit_v1/*.py
-!/release_audit_v1/*.txt
 
 # v227 清单绑定源码（复建缺口补登）
 !c3/corvus/impact_v1_1/i34_demo/i34_cninfo_download_links.txt
@@ -326,12 +305,6 @@
 !/.github/workflows/*.yml
 !/tests/
 !/tests/**
-!/stargazer_plan/tests/
-!/stargazer_plan/tests/**
-!/scripts/
-!/scripts/archive/
-!/scripts/archive/release_audit/
-!/scripts/archive/release_audit/*.py
 /交接摘要.md
 
 # ── full_edition（完整版：规则引擎/工作台/MCP/钉钉机器人）──

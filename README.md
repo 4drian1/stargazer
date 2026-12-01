@@ -61,7 +61,6 @@
 | `stargazer_desktop/` | 生产桌面版：pywebview + Flask 单实例应用（交易计划/助手/持仓/Corvus） |
 | `stargazer_ml/` | 垂直模型训练与推理（Tarot 选股 / Pyxis 风险） |
 | `corvus/` | 信息采集链（公告/快讯/全球市场快照） |
-| `stargazer_plan/` | 交易计划库（CLI / 状态机） |
 | `c3/` | 数据与缓存工具 |
 
 ## 🚀 快速开始（完整版）
