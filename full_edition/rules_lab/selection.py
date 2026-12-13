@@ -12,6 +12,17 @@ def run_selection(snap, rule, P, run, *, universe=None, day=None):
     P = int(P)
     task_day = int(day or P)
     codes = universe or snap.codes()
+    structural = rule.get('events', {}).get('structure_version')
+    pool_rows = {}
+    if structural:
+        from full import strong_pool
+        from .paths import read_json
+        file = strong_pool.STORE/'strong_pool.json'
+        frozen = read_json(file) if file.exists() else {}
+        if frozen.get('data_date') != P:
+            raise ValueError('STRUCTURE_PREVIEW_REQUIRES_SAME_CUTOFF_FROZEN_BOARD_POOL')
+        pool_rows = {r['code']:r for r in frozen.get('rows', [])}
+        codes = [code for code in pool_rows if universe is None or code in universe]
     rows_out = {}
     for code in codes:
         rows = snap.daily_asof(code, P)
@@ -27,6 +38,19 @@ def run_selection(snap, rule, P, run, *, universe=None, day=None):
         if ev.verdict == TRUE:
             kind, status = 'POOLED', DECISION
             geo = zone_geometry(rows, rule['zone'])
+            if structural:
+                from strong_pool_display_v1 import nearby_observation_zones
+                stock = pool_rows[code]
+                if rule.get('events',{}).get('golden_map_version'):
+                    from full.chart_price_map import execution_zones
+                    zones=execution_zones(code,P)
+                else:
+                    zones = [dict(node=node, lower=lo, upper=hi) for node,lo,hi in
+                             nearby_observation_zones(stock['positions'], stock['reference_close'])]
+                z = zones[0] if zones else None
+                geo = (dict(zone_lower=z['lower'], zone_upper=z['upper'],
+                            zone_width_atr=(z['upper']-z['lower'])/stock['atr_ref'],
+                            atr14=stock['atr_ref'], reference_close=stock['reference_close'], zones=zones) if z else None)
             if not geo:
                 rows_out[code] = dict(
                     code=code, decision=UNKNOWN, status=ABSTAIN,

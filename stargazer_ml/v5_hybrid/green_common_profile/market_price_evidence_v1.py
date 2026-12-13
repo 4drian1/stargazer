@@ -285,7 +285,7 @@ if __name__=='__main__':
     request=json.load(sys.stdin)
     cutoff=int(request['cutoff'])
     root=RISK_DIR/'index_minutes_v1'
-    expected=json.loads(gzip.decompress((RISK_DIR/'live_monitor_fingerprints_20261113_v227_flow.json.gz').read_bytes()))
+    expected=json.loads(gzip.decompress((RISK_DIR/'live_monitor_fingerprints_20261119_v240_flow.json.gz').read_bytes()))
     mismatch,ok=verify_fingerprints(expected)
     if not ok:
         raise ValueError('RUNTIME_FINGERPRINT_MISMATCH:'+','.join(mismatch[:5])+(' 等%d项'%len(mismatch) if len(mismatch)>5 else ''))

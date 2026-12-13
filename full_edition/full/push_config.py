@@ -17,9 +17,10 @@ import urllib.request
 from pathlib import Path
 
 FE = Path(__file__).resolve().parents[1]
-CFG = FE / 'data' / 'push_config.json'
+from rules_lab.settings import SETTINGS
+CFG = SETTINGS.config_dir / 'push_config.json'
 
-DEFAULT = dict(channel='none', dingtalk_webhook='', dingtalk_secret='', pushplus_token='')
+DEFAULT = dict(channel='none',dingtalk_webhook='',dingtalk_secret='',pushplus_token='',notifications_from='')
 
 
 def load():
@@ -34,22 +35,23 @@ def load():
 
 def save(doc):
     from rules_lab.paths import atomic_write_json
+    previous=load()
     merged = {**DEFAULT, **{k: str(doc.get(k) or '').strip() for k in DEFAULT}}
+    if previous['channel']=='none' and merged['channel']!='none':
+        from datetime import datetime,timezone,timedelta
+        merged['notifications_from']=datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='seconds')
     atomic_write_json(CFG,merged)
     return merged
 
 
 def public_view():
-    """给界面：令牌只回显后 4 位，不回传完整密钥。"""
+    """Only configuration presence is public; no credential characters are returned."""
     c = load()
-    def mask(v):
-        return ('…' + v[-4:]) if v else ''
     return dict(channel=c['channel'],
                 dingtalk_webhook_set=bool(c['dingtalk_webhook']),
-                dingtalk_webhook_tail=mask(c['dingtalk_webhook']),
                 dingtalk_secret_set=bool(c['dingtalk_secret']),
                 pushplus_token_set=bool(c['pushplus_token']),
-                pushplus_token_tail=mask(c['pushplus_token']))
+                )
 
 
 def send_dingtalk(title, text, cfg=None, timeout=10, *, include_heading=True):
@@ -103,7 +105,7 @@ def send_summary(title, content, *, cfg=None, include_heading=True):
     log_entry.update(title=title[:80], sent_at=datetime.datetime.now().isoformat(timespec='seconds'),
                      content_head=content.split('\n')[0][:120])
     try:
-        with (FE / 'data' / 'push_log.jsonl').open('a', encoding='utf-8') as fh:
+        with (SETTINGS.config_dir / 'push_log.jsonl').open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(log_entry, ensure_ascii=False) + '\n')
     except Exception:
         pass

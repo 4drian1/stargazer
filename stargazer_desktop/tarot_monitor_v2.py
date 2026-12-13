@@ -21,9 +21,8 @@ def save(file, value):
     from runtime_disk_limit_v1 import disk_limit, disk_usage
     limit = disk_limit(root)
     size = len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
-    from persistent_records_v1 import is_record,reserve_space
+    from persistent_records_v1 import is_record
     persistent=is_record(file)
-    if persistent:reserve_space(file,size+65536)
     if not persistent and disk_usage(root) + size + 65536 > limit:
         raise ValueError('RUNTIME_DISK_BUDGET')
     atomic_json(file, value)

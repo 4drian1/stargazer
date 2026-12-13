@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+from threading import Lock
 import time
 
 import pandas as pd
@@ -196,8 +197,116 @@ def model_stock_analysis(code):
             'risk_observations': plan_evidence.risk_lines(evidence['risk'])}
 
 
+def _pyxis_stock_inference(code, bound_risk=None):
+    import subprocess
+    import threading
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from index_minutes_v1 import latest_complete_cutoff
+    from joint_risk_bridge import _worker_paths, completed_cutoff
+    from postclose_risk_runtime import directory
+
+    mirror = latest_complete_cutoff(datetime.now(ZoneInfo('Asia/Shanghai')))
+    cutoff = completed_cutoff(datetime.strptime(str(mirror),'%Y%m%d%H%M%S')) if mirror else None
+    if cutoff is None:
+        return dict(status='SOURCE_PENDING', reason='缺少沪指和创业板指同截止五分钟线', computed_now=False)
+    if bound_risk and bound_risk.get('status')=='AVAILABLE' and bound_risk.get('asof_ts')==cutoff:
+        return dict(bound_risk,computed_now=False,source_mode='SAME_CUTOFF_BOUND_RESULT')
+    key = (code,cutoff)
+    with _PYXIS_LOCK:
+        job = _PYXIS_REQUESTS.get(key)
+        attempt = (job or {}).get('attempt',0)
+        if (job and job['event'].is_set() and job['result'].get('status') != 'AVAILABLE'
+                and time.monotonic() - job['finished'] >= 45):
+            _PYXIS_REQUESTS.pop(key)
+            attempt += 1
+        if key in _PYXIS_REQUESTS:
+            job = _PYXIS_REQUESTS[key]
+            if job['event'].is_set():
+                return dict(job['result'], computed_now=False, source_mode='SAME_CUTOFF_CACHE')
+        elif any(not job['event'].is_set() for job in _PYXIS_REQUESTS.values()):
+            return dict(status='RUNNING', reason='已有单股风险计算正在运行', asof_ts=cutoff, computed_now=False)
+        else:
+            _PYXIS_REQUESTS.clear()
+            job = _PYXIS_REQUESTS[key] = {'event': threading.Event(), 'attempt': attempt}
+
+            def execute():
+                try:
+                    python, worker = _worker_paths()
+                    body = dict(plan=dict(rule_version='TAROT_A_SECOND_CASH_V2', monitor_date=cutoff//1000000,
+                                          rows=[dict(code=code, atr_ref=None, distance_atr=None)]),
+                                positions=[], cutoff=cutoff, runtime=str(directory()), attempt=attempt)
+                    worker = worker.with_name('tarot_intraday_risk_v2.py')
+                    done = subprocess.run([str(python),'-B','-X','utf8',str(worker)],
+                        input=json.dumps(body),capture_output=True,text=True,encoding='utf-8',
+                        timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if done.returncode:
+                        raise ValueError('PYXIS_WORKER_EXIT')
+                    response = json.loads(done.stdout)
+                    risk = (response.get('records') or {}).get(code)
+                    if risk is not None and (response.get('cutoff') != cutoff or response.get('requested_codes') != [code]):
+                        raise ValueError('PYXIS_RESPONSE_BINDING_MISMATCH')
+                    job['result'] = dict(risk or response, asof_ts=cutoff,
+                        computed_now=bool(risk), source_mode='LOCAL_INTRADAY_WORKER')
+                except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                    job['result'] = dict(status='UNAVAILABLE', reason=str(exc)[:180], asof_ts=cutoff, computed_now=False)
+                finally:
+                    job['finished'] = time.monotonic()
+                    job['event'].set()
+
+            threading.Thread(target=execute, name='assistant-pyxis-single-stock', daemon=True).start()
+    if job['event'].wait(10):
+        return job['result']
+    return dict(status='RUNNING', reason='正在计算，可稍后用同一股票重查', asof_ts=cutoff, computed_now=False)
+
+
+_PYXIS_LOCK = Lock()
+_PYXIS_REQUESTS = {}
+
+
 def model_stock_inference(code, model='both'):
-    """Use bound evidence, or compute one frozen selection head without publishing a plan."""
+    """Selection admission and explicitly requested Pyxis inference are independent."""
+    if model not in ('tarot', 'pyxis', 'both'):
+        raise ValueError('模型范围无效')
+    result = _selection_stock_inference(code, model)
+    if model != 'tarot':
+        bound_risk=result.get('risk')
+        risk = _pyxis_stock_inference(code,bound_risk)
+        result = dict(result, risk=risk, risk_inference_status=risk.get('status'),
+                      plan_changed=False, orders_sent=False)
+        if bound_risk and bound_risk.get('status')=='AVAILABLE' and risk.get('status')!='AVAILABLE':
+            result['prior_bound_risk']=bound_risk
+    return result
+
+
+def render_pyxis_stock(result):
+    risk = result.get('risk') or {}
+    labels = {'AVAILABLE':'已取到风险结果','RUNNING':'计算中','SOURCE_PENDING':'等待同截止数据',
+              'EVIDENCE_INSUFFICIENT':'风险证据不足','UNAVAILABLE':'暂不可用'}
+    modes = {'SAME_CUTOFF_CACHE':'同截止缓存','SAME_CUTOFF_BOUND_RESULT':'同截止已绑定证据',
+             'LOCAL_INTRADAY_WORKER':'本地即时推理'}
+    status = risk.get('status')
+    lines = [f"**{result['code']} Pyxis** · {labels.get(status,status or '待核验')}"]
+    if risk.get('asof_ts'):
+        from datetime import datetime
+        stamp=datetime.strptime(str(risk['asof_ts']),'%Y%m%d%H%M%S')
+        lines.append(f"行情截止 {stamp:%Y-%m-%d %H:%M} · {modes.get(risk.get('source_mode'),'本地核验')}")
+    if status=='AVAILABLE':
+        facts=risk.get('context') or {}
+        for key,label in (('amp_232','232 主版'),('amp_266','266 对照版')):
+            if isinstance(facts.get(key),(int,float)):
+                lines.append(f"{label} 不利下探幅度 {facts[key]:.2%}")
+        states=facts.get('board_states') or []
+        if states and isinstance(states[0].get('coverage'),(float,int)):
+            lines.append(f"板块分钟覆盖 {states[0]['coverage']:.1%}")
+    else:
+        reason = risk.get('reason') or '、'.join(map(str,risk.get('reasons') or []))
+        if reason:
+            lines.append(reason)
+    return '\n\n'.join(lines)
+
+
+def _selection_stock_inference(code, model):
     import subprocess
     from pathlib import Path
     import assistant_workflow
@@ -209,8 +318,7 @@ def model_stock_inference(code, model='both'):
     if bound['status'] in ('AVAILABLE', 'PARTIAL'):
         return bound
     if model == 'pyxis':
-        return {**bound, 'inference_status': 'PYXIS_CONTEXT_NOT_BOUND',
-                'inference_reason': '池外Pyxis需要同截止指数、板块及全板块个股分钟上下文；当前缓存不足以按单股同规格推理'}
+        return bound
     try:
         snapshot = assistant_workflow.snapshot()
         p, e = int(snapshot['data_date']), int(snapshot['monitor_date'])

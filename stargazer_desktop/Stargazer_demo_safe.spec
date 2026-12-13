@@ -3,6 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 import os
 import runpy
 import akshare
+from pytdx.reader import gbbq_reader
 
 _RELEASE_ROOT=os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))
 _release=runpy.run_path(os.path.join(_RELEASE_ROOT,'release_audit_v1','verify_live_release.py'))['verify_release'](_RELEASE_ROOT)
@@ -57,6 +58,8 @@ _CORVUS = os.path.join(os.path.dirname(_SPEC_DIR), 'c3', 'corvus', 'impact_v1_1'
 _I34_DEMO_FILES = ['i34_infer.py', 'i34_desktop_integration.py', 'i34_vocab.json',
                    'i34_receipt_index.json', 'i34_deepseek_input.json', 'i34_cninfo_download_links.txt',
                    'i34_stock_linkage_v1.py']
+# joblib resolves these classes from the bundled model at runtime.
+hiddenimports += ['sklearn.linear_model._logistic', 'sklearn.preprocessing._data']
 datas += [(os.path.join(_CORVUS, 'i34_demo', _f), 'i34_demo') for _f in _I34_DEMO_FILES]
 datas += [(os.path.join(_CORVUS, 'model_a', 'materiality_v1_build',
                        'materiality_d2_4_desktop_shadow_records_v0_1.jsonl'),
@@ -75,6 +78,10 @@ for _d in ('i25_quantity_repair_fixed_fit_20261029_v1',
 datas += [('ths_board_frozen_members_v1.json', '.')]
 datas += [('ths_board_verified_catalog_v1.json', '.')]
 datas += [('ths_industry_source_seed_v1.json.gz', '.')]
+datas += [('vendor/eltdx', 'vendor/eltdx'), ('vendor/eltdx-3.3.5.dist-info', 'vendor/eltdx-3.3.5.dist-info')]
+hiddenimports += ['market_data_config_v1', 'postclose_data_update_v1', 'tdx_supply_v1', 'ths_board_kline_v1']
+hiddenimports += ['tdx_corporate_events_v1']
+datas += [(gbbq_reader.__file__, 'pytdx/reader'), ('tdx_confirmed_delistings_v1.json', '.')]
 hiddenimports += ['cross_process_lock_v1', 'instance_guard_v1', 'instance_state_store_v1',
                   'plan_board_change_v1', 'ths_board_identity_v1', 'ths_board_supply_v1', 'monitor_release_acceptance_v1',
                   'strong_sector_pool_prep_v1', 'daily_tarot_v1']
@@ -84,7 +91,7 @@ hiddenimports += ['strong_pullback_positions_v1']
 hiddenimports += ['persistent_records_v1']
 
 a = Analysis(['app.py'], pathex=['../stargazer_ml/v5_hybrid/opportunity_v2/contracts',
-             '../stargazer_ml/v5_hybrid/risk_r0_v1',
+             os.path.join(_RELEASE_ROOT, 'stargazer_ml/v5_hybrid/risk_r0_v1'),
              os.path.join(_CORVUS, 'i34_demo')], binaries=binaries, datas=datas,
              hiddenimports=hiddenimports, hookspath=[], hooksconfig={}, runtime_hooks=[],
              excludes=['langgraph', 'langchain', 'langchain_core', 'langsmith',

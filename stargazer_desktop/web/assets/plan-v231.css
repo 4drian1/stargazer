@@ -1,0 +1,26 @@
+#plan-market-date {
+  white-space: nowrap;
+}
+
+.plan-meta:has(#plan-market-date) > div:last-child b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-meta:has(#plan-market-date) > div > .tiny {
+  white-space: nowrap;
+}
+
+@media (min-width: 800px) {
+  .plan-meta:has(#plan-market-date) {
+    grid-template-columns: max-content max-content max-content max-content minmax(0, 1fr);
+  }
+}
+
+#plan-market-status:not(:empty) {
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}

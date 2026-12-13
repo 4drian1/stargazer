@@ -30,6 +30,11 @@ def build(p_day: int, monitor_day: int, history_days: int, out_dir: Path,
           minute_codes: set[str] | None = None, holes: dict | None = None,
           minute_history_days: int = 10):
     holes = holes or {}
+    from full.market_data import get_provider
+    provider=get_provider()
+    metadata=provider.manifest()
+    if metadata.get('price_basis') not in ('RAW_TDX_VIPDOC','RAW'):
+        raise ValueError('SNAPSHOT_REQUIRES_VERIFIED_RAW_PRICE_BASIS')
     cal = V.calendar_days()
     idx = {d: i for i, d in enumerate(cal)}
     if p_day not in idx or monitor_day not in idx:
@@ -52,7 +57,7 @@ def build(p_day: int, monitor_day: int, history_days: int, out_dir: Path,
             continue
         fs = V.float_shares(stem)
         name = names.get(stem[2:], '') or ''
-        is_st = 1 if ('ST' in name.upper()) else 0
+        is_st = 1 if ('ST' in name.upper()) else (0 if name else None)
         packed = []
         prev_close = None
         for r in rows:
@@ -63,8 +68,8 @@ def build(p_day: int, monitor_day: int, history_days: int, out_dir: Path,
                            int(r['volume']), round(r['amount'], 1),
                            round(pc, 3) if pc else None,
                            round(pct, 5) if pct is not None else None,
-                           is_st,
-                           round(r['close'] * fs, 1) if fs else None,
+                           r.get('is_st',is_st),
+                           r.get('float_mv',round(r['close'] * fs, 1) if fs else None),
                            1.0])
             prev_close = r['close']
         daily_codes[stem[2:]] = packed
@@ -99,17 +104,17 @@ def build(p_day: int, monitor_day: int, history_days: int, out_dir: Path,
     print('minutes done, codes=%d missing=%d' % (len(minutes_days[str(monitor_day)]), len(miss)), flush=True)
 
     _gz_write(out_dir / 'daily.json.gz', dict(columns=DAILY_COLUMNS, codes=daily_codes,
-                                              price_basis='RAW_TDX_VIPDOC',
+                                              price_basis=metadata['price_basis'],
                                               qfq_basis='NONE_FACTOR_1'))
     _gz_write(out_dir / 'minutes.json.gz', dict(columns=MINUTE_COLUMNS, days=minutes_days))
     _gz_write(out_dir / 'corporate_events.json.gz', dict(events={},
               note='round1 not populated; strong_pullback does not use corporate events'))
     (out_dir / 'calendar.json').write_text(json.dumps(
         dict(contract='RULES_LAB_CALENDAR_V1',
-             count=len([d for d in cal if d <= monitor_day]),
-             first=str(cal[0]), last=str(monitor_day),
-             days=[str(d) for d in cal if d <= monitor_day],
-             source='DERIVED_FROM_TDX_DAILY_SOURCE_V2_CALENDAR',
+             count=len(cal),
+             first=str(cal[0]), last=str(cal[-1]),
+             days=[str(d) for d in cal],
+             source='CONFIGURED_PROVIDER_CALENDAR',
              cross_check=dict(external_count=len(cal), external_first=str(cal[0]),
                               external_last=str(cal[-1]),
                               note='calendar from tdx_daily_source_v2 (akshare file_fold); '
@@ -126,6 +131,17 @@ def build(p_day: int, monitor_day: int, history_days: int, out_dir: Path,
                     minute_days=len(minutes_days),
                     universe=len(daily_codes), minute_codes=len(minutes_days[str(monitor_day)]),
                     price_basis='RAW_TDX_VIPDOC', qfq_basis='NONE_FACTOR_1')
+    from full.market_data import get_provider
+    provider=get_provider()
+    manifest.update(provider=provider.manifest(),stock_names=names,
+                    price_basis=provider.manifest()['price_basis'],daily_through=monitor_day,
+                    data_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in out_dir.iterdir()
+                                 if p.is_file() and p.name!='snapshot_manifest.json'})
+    from full.strong_pool import strong_watch,_memberships
+    boards=strong_watch()
+    if boards:
+        members,info=_memberships(boards)
+        manifest['board_memberships']={b:dict(members=members[b],metadata=info[b]) for b in boards}
     body = json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode('utf-8')
     manifest['snapshot_fingerprint'] = hashlib.sha256(body).hexdigest()
     (out_dir / 'snapshot_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=1),

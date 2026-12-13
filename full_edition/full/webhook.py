@@ -2,6 +2,7 @@
 设置 env STARGAZER_WEBHOOK_URL 或 data/webhook_url.txt 时，回执在落账本后转发
 （失败仅记录，不影响本地回执；适合用户已有钉钉机器人/自有 Webhook）。"""
 from __future__ import annotations
+from rules_lab.settings import SETTINGS
 import json
 import os
 import urllib.request
@@ -14,7 +15,7 @@ def webhook_url():
     env = os.environ.get('STARGAZER_WEBHOOK_URL')
     if env:
         return env
-    f = FE / 'data' / 'webhook_url.txt'
+    f = SETTINGS.config_dir / 'webhook_url.txt'
     return f.read_text(encoding='utf-8').strip() if f.is_file() else None
 
 

@@ -30,6 +30,10 @@ def digest(value):return hashlib.sha256(encoded(value)).hexdigest()
 
 
 def save(file,value):
+    if file == root() / 'alerts.json':
+        from pentacles_monitor import atomic_json
+        atomic_json(file,value)
+        return
     from tarot_monitor_v2 import save as bounded_save
     bounded_save(file,value)
 
@@ -66,12 +70,16 @@ def constituent_versions(names):
     return versions
 
 
-def frozen(names,day):
+def frozen(names,day,*,published_members=False):
     matches=[]
     for file in (root()/'pools').glob(str(day)+'_*.json'):
         value=json.loads(file.read_bytes())
         if value.get('contract')!=CONTRACT or value.get('boards')!=sorted(set(names)):continue
-        if value.get('constituent_versions', {}) != constituent_versions(names):continue
+        if published_members and value.get('manual_refresh') is True:continue
+        versions=value.get('constituent_versions',{})
+        if not isinstance(versions,dict):continue
+        if not published_members and versions!=constituent_versions(names):continue
+        if value.get('observation_date')!=day or int(value.get('data_date') or 0)>=day:continue
         if str(value['built_at'])>=str(day)+'093000':continue
         if digest(value['rows'])!=value['rows_sha256']:raise ValueError('STRONG_POOL_HASH')
         matches.append(value)
@@ -81,7 +89,7 @@ def frozen(names,day):
 def monitoring_pool(boards, day):
     # Explicit publication is independent of the formal model plan.
     from strong_sector_pool_prep_v1 import manual_pool
-    return manual_pool(day) or (frozen(boards, day) if boards else None)
+    return manual_pool(day) or (frozen(boards,day,published_members=True) if boards else None)
 
 
 def event_pool(boards, event):
@@ -126,6 +134,35 @@ def worker(request):
     return build_pool(request) if request['mode']=='POOL' else fetch_indicators(request)
 
 
+def _daily_part_bounds(parts):
+    """Skip only parts whose Parquet statistics exclude every requested code."""
+    import pyarrow.parquet as parquet
+    bounds = []
+    for part in parts:
+        with parquet.ParquetFile(part) as file:
+            column = file.schema.names.index('code')
+            stats = [file.metadata.row_group(i).column(column).statistics
+                     for i in range(file.metadata.num_row_groups)]
+            ranges = [(s.min, s.max) for s in stats
+                      if s and s.has_min_max and isinstance(s.min, str) and isinstance(s.max, str)]
+            if ranges and len(ranges) == len(stats):
+                bounds.append((part, min(lo for lo, _ in ranges), max(hi for _, hi in ranges)))
+            else:
+                bounds.append((part, None, None))
+    return bounds
+
+
+def _daily_parts_for_codes(bounds, codes):
+    from bisect import bisect_left
+    for part, low, high in bounds:
+        if low is None:
+            yield part
+        else:
+            first = bisect_left(codes, low)
+            if first < len(codes) and codes[first] <= high:
+                yield part
+
+
 def build_pool(request):
     import pandas as pd
     from sector_rule_scan import source_context,resolve_board,sha
@@ -162,9 +199,12 @@ def build_pool(request):
             if re.fullmatch(r'(?:00|30|60|68)\d{4}',code):members.setdefault(code,[]).append(requested)
     core=tarot.frozen();tarot.verified_manifest(core)
     rows=[];excluded=[];seen=set();evaluated=0
-    for offset in range(0,len(members),32):
-        codes=sorted(members)[offset:offset+32]
-        frames=[pd.read_parquet(p,columns=['code','name',*core.NUMERIC,'float_share'],filters=[('code','in',codes),('date','<=',ctx['P'])]) for p in ctx['parts']]
+    ordered=sorted(members)
+    bounds=_daily_part_bounds(ctx['parts']) if ordered else []
+    for offset in range(0,len(ordered),32):
+        codes=ordered[offset:offset+32]
+        frames=[pd.read_parquet(p,columns=['code','name',*core.NUMERIC,'float_share'],filters=[('code','in',codes),('date','<=',ctx['P'])]) for p in _daily_parts_for_codes(bounds, codes)]
+        if not frames:continue
         data=pd.concat(frames,ignore_index=True)
         for code,g in data.groupby('code',sort=False):
             code=str(code).zfill(6);seen.add(code)
@@ -790,7 +830,7 @@ def deliver_touch_event(event_id, state_file, plan_ref, *, get_plan, get_cfg,
             # Reservation write failed -> must NOT continue to send.
             lane.update_event(state_file, event_id, delivery_status='WAIT_REVERIFY',
                               delivery_retry_after_epoch=now.timestamp() + lane.POLL_INTERVAL_SECONDS,
-                              reverify_error='RESERVATION_WRITE_FAILED:' + type(exc).__name__)
+                              reverify_error='RESERVATION_WRITE_FAILED:' + type(exc).__name__ + ':' + str(exc)[:140])
             return
 
     broadcast(dict(type='push', kind='strong_sector', title=title, body=body,
@@ -1138,7 +1178,7 @@ def deliver_indicator_supplement(event_id, state_file, plan_ref, *, get_plan, ge
         except Exception as exc:
             lane.update_event(state_file, event_id, indicator_supplement_status='WAIT_RETRY',
                               supplement_retry_after_epoch=now.timestamp() + lane.POLL_INTERVAL_SECONDS,
-                              supplement_error='RESERVATION_WRITE_FAILED:' + type(exc).__name__)
+                              supplement_error='RESERVATION_WRITE_FAILED:' + type(exc).__name__ + ':' + str(exc)[:140])
             return
 
     broadcast(dict(type='push', kind='strong_sector', title=title, body=body,

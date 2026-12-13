@@ -14,16 +14,19 @@ import sys
 from pathlib import Path
 
 FE = Path(__file__).resolve().parents[1]
-PROFILE = FE.parents[1] / 'stargazer_ml' / 'v5_hybrid' / 'green_common_profile'
+from rules_lab.settings import SETTINGS
+PROFILE = SETTINGS.models_dir / 'v5_hybrid' / 'green_common_profile'
 
 
-def _prep_daily_parquet(snapshot_dir: Path, out_dir: Path, names: dict, p_day: int):
+def _prep_daily_parquet(snapshot_dir: Path, out_dir: Path, names: dict, p_day: int, codes=None):
     import gzip
     import pandas as pd
     d = json.loads(gzip.decompress((snapshot_dir / 'daily.json.gz').read_bytes()))
     cols = d['columns']
     frames = []
     for code, rows in d['codes'].items():
+        if codes is not None and code not in codes:
+            continue
         kept = [r for r in rows if r[0] <= p_day]
         if len(kept) < 70:
             continue
@@ -33,21 +36,28 @@ def _prep_daily_parquet(snapshot_dir: Path, out_dir: Path, names: dict, p_day: i
         frames.append(df[['code', 'name', 'date', 'open', 'high', 'low', 'close',
                           'volume', 'amount', 'pre_close', 'is_st', 'float_mv']])
     out_dir.mkdir(parents=True, exist_ok=True)
-    pd.concat(frames, ignore_index=True).to_parquet(out_dir / 'part_000.parquet', index=False)
+    if frames:
+        pd.concat(frames, ignore_index=True).to_parquet(out_dir / 'part_000.parquet', index=False)
     return len(frames)
 
 
-def run_shadow(freeze_path: Path, snapshot_dir: Path, out_path: Path):
+def run_shadow(freeze_path: Path, snapshot_dir: Path, out_path: Path, *, candidate_only=False):
     sys.path.insert(0, str(PROFILE))
-    sys.path.insert(0, str(FE.parents[1] / 'stargazer_desktop'))
+    sys.path.insert(0, str(SETTINGS.desktop_dir))
     import tarot_live_v2 as tarot
 
     fr = json.loads(Path(freeze_path).read_bytes())
     P = int(fr['observation_day'])
     from full.vipdoc_reader import stock_names
     names = stock_names()
-    daily_dir = FE / '_tmp' / 'tarot_daily' / str(P)
-    n_codes = _prep_daily_parquet(Path(snapshot_dir), daily_dir, names, P)
+    daily_dir = out_path.parent / 'candidate_daily' if candidate_only else FE / '_tmp' / 'tarot_daily' / str(P)
+    codes = {r['code'] for r in fr['candidates']} if candidate_only else None
+    n_codes = _prep_daily_parquet(Path(snapshot_dir), daily_dir, names, P, codes=codes)
+    if candidate_only and not n_codes:
+        out = dict(table=[dict(code=c, arm='未准入', tarot_score=None, reason='历史不足 70 日')
+                          for c in sorted(codes)])
+        out_path.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
+        return out
     print('daily parquet codes:', n_codes)
     # 生产目录的完成标记：build 的输入指纹要读它（须在 build 之前写好）
     import hashlib as _hl
@@ -64,7 +74,10 @@ def run_shadow(freeze_path: Path, snapshot_dir: Path, out_path: Path):
     body = json.dumps({k: v for k, v in man.items() if k != 'snapshot_fingerprint'},
                       sort_keys=True, ensure_ascii=False).encode()
     assert man['snapshot_fingerprint'] == _hl.sha256(body).hexdigest(), 'SNAPSHOT_FINGERPRINT_MISMATCH'
-    assert man['p_day'] == P, 'snapshot p_day != freeze observation_day'
+    if candidate_only:
+        assert int(man['daily_through']) == P, 'snapshot daily_through != freeze observation_day'
+    else:
+        assert man['p_day'] == P, 'snapshot p_day != freeze observation_day'
 
     # build() 在函数内 `from tdx_daily_source_v2 import daily_directory`，
     # 必须补丁源模块属性；同时记录调用，事后校验消费的是演练目录。
@@ -271,10 +284,11 @@ def main():
     ap.add_argument('--freeze', required=True)
     ap.add_argument('--snapshot', default=str(FE / 'snapshot'))
     ap.add_argument('--out', default=None)
+    ap.add_argument('--candidate-only', action='store_true')
     a = ap.parse_args()
     P = json.loads(Path(a.freeze).read_bytes())['observation_day']
     out = Path(a.out) if a.out else FE / 'reports' / ('tarot_shadow_%s.json' % P)
-    run_shadow(a.freeze, a.snapshot, out)
+    run_shadow(a.freeze, a.snapshot, out, candidate_only=a.candidate_only)
 
 
 if __name__ == '__main__':

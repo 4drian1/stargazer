@@ -90,3 +90,22 @@ start.bat
 
 本项目为个人学习与研究用途，所有交易动作均为**本地模拟**，不连接券商实盘，
 不构成任何投资建议。市场有风险，投资需谨慎。
+
+## 构建依赖与未随源码发布的资产（R61）
+
+干净克隆可直接阅读源码、运行 Agent 样例与大部分测试；**完整打包 EXE 还需以下资产**（按
+`full_edition/tools/build_desktop_trial.py` 逐项核对）：
+
+| 依赖 | 说明 | 获取方式 |
+|---|---|---|
+| `stagazer_r/full_release/snapshot/` | 打包种子快照（行情与状态基线） | 项目发布渠道单独提供 |
+| `stargazer_ml/v5_hybrid/green_common_profile/tarot_live_manifest_*_rel.json.gz` 及其 `frozen_inputs` | 冻结模型资产，按 sha256 校验 | 项目发布渠道单独提供 |
+| `stargazer_ml/v5_hybrid/risk_r0_v1/live_monitor_fingerprints_*_v*_flow.json.gz` 及其 `frozen_inputs` | 风险清单与冻结输入，按 sha256 校验 | 项目发布渠道单独提供 |
+| `c3/corvus/impact_v1_1/` 的 i24/i25/i28/i29/i33 拟合目录与 `i34_demo/` | Corvus 影响实验产物（约 2.4 GB） | 项目发布渠道单独提供 |
+| `stargazer_desktop/vendor/eltdx` | 通达信 eltdx 3.3.5（cp310-abi3） | `pip install eltdx` 或随试用包内置 |
+| R61 EXE（约 650 MiB） | 桌面试用版可执行文件 | GitHub Releases 下载 |
+
+运行数据（`market_data/`、`output/`、`data/`、`run*/`、`snapshot*/`、`reports/`）一律不入库；
+真实配置只提交 `*.example.*`，密钥政策见下文。部分源码的默认路径回退仍写作 `D:/stargazer/...`，
+已通过环境变量覆盖（如 `STARGAZER_TRIAL_PRODUCTION_CONFIG`、`STARGAZER_MARKET_DATA`），
+非本机布局请设置环境变量。

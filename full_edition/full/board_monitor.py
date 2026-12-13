@@ -11,6 +11,7 @@ from full.push_config import load as push_config, send_summary
 
 LOCK = Lock()
 _WORKER = None
+DELIVERY_FROM = None
 INTERVAL = 20
 BATCH = 120
 SEND_INTERVAL = 3.2
@@ -165,6 +166,20 @@ def tick(now=None, quote_fn=None):
         LOCK.release()
 
 
+def _mirror_structure_event(key, event):
+    if not event.get('kind', '').startswith('STRUCTURE_'):
+        return
+    from full.pullback_state import STORE as structure_store, LOCK as structure_lock
+    from full.index_structure_monitor import STORE as index_store, LOCK as index_lock
+    stock = event['code'].isdigit()
+    target = (structure_store if stock else index_store)/(event['code']+'.json')
+    with structure_lock if stock else index_lock:
+        book = pool._read(target)
+        if key in book.get('events', {}):
+            book['events'][key].update({k:event[k] for k in ('delivery', 'supplement') if k in event})
+            atomic_write_json(target, book)
+
+
 def _update(at,key,**changes):
     with LOCK:
         file = _file(at)
@@ -173,12 +188,113 @@ def _update(at,key,**changes):
         if event is not None:
             event.update(changes)
             atomic_write_json(file,doc)
+            _mirror_structure_event(key, event)
 
 
-def deliver_once(now=None):
+def unified_tick(now=None, quote_fn=None):
+    from collections import Counter
+    from full.unified_live import evaluate_quote, live_targets
+    from full.vipdoc_reader import calendar_days
+
+    at = now or datetime.now(pool.ZONE)
+    day = int(at.strftime('%Y%m%d'))
+    if not _session(at) or day not in calendar_days():
+        return
+    with LOCK:
+        prior = pool._read(_file(at))
+    targets = live_targets(day)
+    cursor = int(prior.get('cursor', 0))
+    requested = _rolling(sorted(targets), cursor)
+    counts = Counter()
+    events = {}
+    error = None
+    code_errors = {}
+    try:
+        quotes = (quote_fn or _quotes)(requested) if requested else {}
+        if not isinstance(quotes, dict):
+            raise ValueError('报价格式无效')
+    except (OSError, ValueError, TypeError) as exc:
+        quotes, error = {}, type(exc).__name__
+    checked = now or datetime.now(pool.ZONE)
+    active = live_targets(day)
+    for code in requested:
+        structural = targets[code]['rule_binding'].get('structure_version')
+        if (not structural and code in prior.get('alerts', {})) or active.get(code) != targets[code]:
+            continue
+        quote = quotes.get(code) or {}
+        if not _quality(quote, checked):
+            counts['NO_VALID_QUOTE'] += 1
+            continue
+        quote = dict(quote, price=float(quote['price']), prev=float(quote['prev']),
+                     time=str(quote['time']))
+        if structural:
+            from full.structure_runtime import signal_facts
+            try:
+                view, (book, new_events) = signal_facts(targets[code], quote, checked)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                code_errors[code]=type(exc).__name__+': '+str(exc)[:160]
+                counts['FACTS_UNAVAILABLE']+=1
+                continue
+            counts[book['state'].get('status', 'STRUCTURE_PENDING')] += 1
+            # The strategy ledger is the durable outbox. A restart between its
+            # commit and this monitor-file commit must not lose the event.
+            queued = [e for e in book['events'].values() if e.get('delivery')=='QUEUED'
+                      and e['id'] not in prior.get('alerts', {}) and int(e['at'])//1000000==day]
+            for item in queued:
+                z = targets[code]['rule_binding']['zones'][0]
+                live_in_band = any(b['lower']<=quote['price']<=b['upper'] for b in targets[code]['rule_binding']['zones'])
+                live_allowed = (item['kind']=='INVALIDATED' or
+                    quote['price']<quote['prev'] and (item['kind']=='FIRST_TRIAL' or live_in_band))
+                event = dict(item, at=str(item['at']), name=targets[code].get('name', code),
+                             kind='STRUCTURE_'+item['kind'], quote=quote, observed_at=checked.isoformat(),
+                             lower=z['lower'], upper=z['upper'], next_band=None, priority='结构',
+                             source=targets[code]['alert_source'], boards=targets[code]['rule_binding']['boards'],
+                             binding_sha=pool.content_hash(targets[code]['rule_binding']),
+                             indicator_status='NOT_REQUIRED', attempts=0,
+                             current_price=quote['price'], current_in_band=live_in_band,
+                             delivery='PENDING' if live_allowed and int(item['at']) == max((b['ts'] for b in view['minute_bars']), default=0)
+                             else 'LOCAL_ONLY')
+                events[item['id']] = event
+            continue
+        try:
+            verdict, event = evaluate_quote(targets[code], quote, checked)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            code_errors[code]=type(exc).__name__+': '+str(exc)[:160]
+            counts['FACTS_UNAVAILABLE']+=1
+            continue
+        counts[verdict] += 1
+        if event:
+            events[code] = event
+    with LOCK:
+        doc = pool._read(_file(at))
+        doc.setdefault('alerts', {}).update(events)
+        doc.update(at=checked.isoformat(), status='LIVE_RULES' if requested else 'NO_RULE_TARGETS',
+                   target_count=len(targets), checks=dict(counts), cursor=cursor+BATCH, error=error,
+                   code_errors=code_errors)
+        atomic_write_json(_file(at), doc)
+        for key, event in events.items():
+            _mirror_structure_event(key, event)
+
+
+def unified_status(now=None):
+    from collections import Counter
+    from full.unified_live import live_targets
+
+    at = now or datetime.now(pool.ZONE)
+    day = int(at.strftime('%Y%m%d'))
+    doc = pool._read(_file(at))
+    cfg = push_config()
+    return dict(status=doc.get('status') or ('WAIT_MONITOR' if _session(at) else 'OUT_OF_SESSION'),
+                at=doc.get('at'), target_count=len(live_targets(day)), checks=doc.get('checks', {}),
+                deliveries=dict(Counter(e['delivery'] for e in doc.get('alerts', {}).values())),
+                channel=cfg['channel'], dingtalk_ready=bool(cfg['channel']=='dingtalk' and cfg['dingtalk_webhook']),
+                error=doc.get('error'), code_errors=doc.get('code_errors',{}))
+
+
+def deliver_once(now=None, *, unified=False):
     from full.strong_touch import first_card,supplement_card
     at = now or datetime.now(pool.ZONE)
-    if not pool.watch_config()['enabled']:
+    if not (_session(at) if unified else pool.watch_config()['enabled']):
         return False
     cfg = push_config()
     send = ((cfg['channel']=='dingtalk' and cfg.get('dingtalk_webhook')) or
@@ -195,28 +311,61 @@ def deliver_once(now=None):
             return False
         key,event = selected
         field = 'delivery' if first else 'supplement'
+        from rules_lab.paths import ROOT
+        activation=pool._read(ROOT/'data/trial_import.json').get('notifications_from')
+        boundaries=[dt for dt in (DELIVERY_FROM,datetime.fromisoformat(activation) if activation else None,
+                    datetime.fromisoformat(cfg['notifications_from']) if cfg.get('notifications_from') else None) if dt]
+        boundary=max(boundaries) if boundaries else None
+        if boundary and datetime.strptime(str(event['at']),'%Y%m%d%H%M%S').replace(tzinfo=pool.ZONE)<boundary:
+            event[field]='HISTORICAL_ONLY'
+            atomic_write_json(file,doc)
+            _mirror_structure_event(key,event)
+            return False
+        if unified:
+            from full.unified_live import live_targets
+            target = live_targets(int(at.strftime('%Y%m%d'))).get(event['code'])
+            index_risk = event.get('kind') == 'STRUCTURE_INDEX_RISK'
+            if not index_risk and (not target or pool.content_hash(target['rule_binding']) != event.get('binding_sha')):
+                event[field] = 'CANCELLED_BINDING_CHANGED'
+                atomic_write_json(file, doc)
+                _mirror_structure_event(key, event)
+                return False
+            if first and not _quality(event['quote'], at):
+                event[field] = 'EXPIRED_QUOTE'
+                atomic_write_json(file, doc)
+                _mirror_structure_event(key, event)
+                return False
         if not send:
             event[field] = 'LOCAL_ONLY'
             atomic_write_json(file,doc)
+            _mirror_structure_event(key, event)
             return False
         card = first_card(event) if first else supplement_card(event)
+        from full import notification_journal as journal
+        journal_key=journal.rule_key(event,key,field,at.date())
+        if not journal.claim(journal_key,at.isoformat()):
+            event[field]='DUPLICATE_SUPPRESSED'
+            atomic_write_json(file,doc)
+            return False
         event[field] = 'SENDING'
         if card.get('includes_indicators'):
             event['supplement'] = 'INCLUDED_IN_FIRST'
         atomic_write_json(file,doc)
+        _mirror_structure_event(key, event)
     try:
         result = send_summary(card['title'],card['body'],cfg=cfg,include_heading=False)
         delivery = 'SENT' if result.get('ok') else 'UNKNOWN' if result.get('unknown') else 'FAILED'
     except Exception:
         delivery = 'UNKNOWN'
+    journal.finish(journal_key,delivery,at.isoformat())
     _update(at,key,**{field:delivery})
     return True
 
 
-def indicator_once(now=None):
+def indicator_once(now=None, *, unified=False):
     from full.strong_touch import compute_indicators
     at = now or datetime.now(pool.ZONE)
-    if not _session(at) or not pool.watch_config()['enabled']:
+    if not _session(at) or (not unified and not pool.watch_config()['enabled']):
         return False
     with LOCK:
         file = _file(at)
@@ -257,18 +406,26 @@ def _recover(at):
                 changed = True
         if changed:
             atomic_write_json(file,doc)
+            for key, event in doc.get('alerts', {}).items():
+                _mirror_structure_event(key, event)
 
 
-def start():
-    global _WORKER
+def start(*, unified=False):
+    global _WORKER, DELIVERY_FROM
     if _WORKER and _WORKER.is_alive():
         return
+    DELIVERY_FROM=datetime.now(pool.ZONE)
     import logging
 
     def follow():
         while True:
             try:
-                tick()
+                (unified_tick if unified else tick)()
+                if unified:
+                    from full.index_structure_monitor import tick as index_tick
+                    index_tick(datetime.now(pool.ZONE))
+                    from full.structure_runtime import freeze_after_close
+                    freeze_after_close(datetime.now(pool.ZONE))
             except (OSError, ValueError, KeyError, TypeError, ImportError):
                 logging.getLogger(__name__).exception('Board monitor pass failed')
             sleep(INTERVAL)
@@ -284,7 +441,7 @@ def start():
             sleep(max(.2,delay-(monotonic()-started)) if worked else 1)
 
     _recover(datetime.now(pool.ZONE))
-    Thread(target=consume,args=(deliver_once,SEND_INTERVAL),name='full-board-delivery',daemon=True).start()
-    Thread(target=consume,args=(indicator_once,0.5),name='full-board-indicators',daemon=True).start()
+    Thread(target=consume,args=(lambda: deliver_once(unified=unified),SEND_INTERVAL),name='full-board-delivery',daemon=True).start()
+    Thread(target=consume,args=(lambda: indicator_once(unified=unified),0.5),name='full-board-indicators',daemon=True).start()
     _WORKER = Thread(target=follow,name='full-board-monitor',daemon=True)
     _WORKER.start()

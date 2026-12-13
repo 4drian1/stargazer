@@ -260,6 +260,9 @@ def _field_coverage_summary(events):
 def run_monitor(snap, rule, freeze, run, inbox, events, *, restart=False,
                 max_age_seconds=MAX_QUOTE_AGE_SECONDS, fail_on=None, tag='',
                 crash_points=None):
+    if rule.get('events', {}).get('structure_version'):
+        from full.structure_replay import run_monitor as structural_monitor
+        return structural_monitor(snap, rule, freeze, run, inbox, events, tag=tag, restart=restart)
     day = int(freeze['day'])
     ref = freeze['rule_ref']
     fail_on = set(fail_on or ())

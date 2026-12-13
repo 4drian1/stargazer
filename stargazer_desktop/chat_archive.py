@@ -34,6 +34,21 @@ def tool_content(result, file):
     if len(raw) <= 10000:
         return raw
     evidence = workflow.store('tool_evidence', {'session': file.stem, 'result': json.loads(raw)})
+    if isinstance(result, dict) and result.get('map_basis') == 'EXISTING_GOLDEN_PRICE_RULE_NOT_LEARNED_SCORE':
+        summary = {key: result[key] for key in (
+            'code', 'status', 'reason', 'policy', 'data_date', 'requested_data_date',
+            'reference_close', 'atr_ref', 'source_mode', 'zone_note', 'plan_eligible', 'analysis_id',
+        ) if key in result}
+        if 'source' in result:
+            summary['source_kind'] = result['source']['kind']
+        for key in ('confirmed_bands', 'resonance_bands', 'node_zones'):
+            summary[key] = [{field: row[field] for field in (
+                'node', 'lower', 'upper', 'zone_lower', 'zone_upper', 'source_waves',
+            ) if field in row} for row in result.get(key, [])]
+        return workflow.encoded({
+            **summary, 'evidence_id': evidence['id'],
+            'detail_notice': '已确认节点、共振带及规则观察区已载入。端点来源和临时波段明细保存在本地。',
+        }).decode()
     if isinstance(result,dict) and result.get('kind') in ('CONFIRMED_PLAN_VIEW_V1','MINUTE_REVIEW_VIEW_V1'):
         return workflow.encoded({**result,'evidence_id':evidence['id'],
             'detail_notice':'可读名单与复盘事实已完整载入；原始证据保留本地，不需要用户重新提供。'}).decode()

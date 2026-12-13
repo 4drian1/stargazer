@@ -47,6 +47,9 @@ def _verify_snapshot():
     """正常入口的快照完整性校验：manifest 指纹自洽 + 数据文件哈希匹配。"""
     import gzip
     import hashlib
+    from full.market_data import config,get_provider
+    if config().get('source')=='snapshot':
+        return get_provider().receipt
     mp = SNAPSHOT / 'snapshot_manifest.json'
     if not mp.is_file():
         raise SystemExit('SNAPSHOT_MISSING:' + str(mp))
@@ -268,6 +271,14 @@ def cmd_serve(a):
 def main(argv=None, *, result=None):
     ap = argparse.ArgumentParser(prog='full')
     sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('doctor',help='检查数据源、周期覆盖和运行目录')
+    p.add_argument('--code',default='600519');p.add_argument('--day',type=int)
+    def doctor(args):
+        from full.doctor import inspect
+        value=inspect(args.code,args.day)
+        print(json.dumps(value,ensure_ascii=False,indent=2))
+        return 0 if value['ok'] else 1
+    p.set_defaults(fn=doctor)
     p = sub.add_parser('run', help='全链回放：选股→冻结→监控→复盘')
     p.add_argument('--rule', default='strong_pullback@v1')
     p.add_argument('--days', type=int, nargs='*')
@@ -308,7 +319,8 @@ def main(argv=None, *, result=None):
     p.set_defaults(fn=cmd_serve)
     a = ap.parse_args(argv)
     a.result = result
-    ensure_dirs()
+    if a.cmd!='doctor':
+        ensure_dirs()
     return a.fn(a)
 
 

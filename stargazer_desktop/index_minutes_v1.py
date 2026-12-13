@@ -2,6 +2,7 @@
 import json
 import importlib.util
 import os
+import struct
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,9 @@ if paths.FROZEN:
 def _tdx_root_default():
     """TDX vipdoc 路径兜底：本机私有路径不入库。
     环境变量 > 本机覆盖文件 data/tdx_root.txt（已 gitignore）> 通用占位符。"""
+    from market_data_config_v1 import configured, vipdoc_root
+    if configured():
+        return str(vipdoc_root())
     override = Path(paths.data_file('data/tdx_root.txt', seed_from_bundle=False))
     if override.is_file():
         text = override.read_text(encoding='utf-8').strip()
@@ -241,11 +245,10 @@ def _read_tdx_kline(symbol, spec, period, path, limit):
     from math import isfinite
     now = datetime.now()
     if period == '1d':
-        from tdx_daily_source_v2 import read_day
         through = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
-        frame, meta = read_day(path, int(through.strftime('%Y%m%d')))
-        rows = frame[['date', 'open', 'high', 'low', 'close']].rename(columns={'date': 'ts'}).to_dict('records')
-        sha = meta['sha256']
+        data = path.read_bytes()
+        rows = _index_daily_chart_rows(data, int(through.strftime('%Y%m%d')), limit)
+        sha = sha256(data).hexdigest()
     else:
         updater = _load_updater()
         data = path.read_bytes()
@@ -257,6 +260,30 @@ def _read_tdx_kline(symbol, spec, period, path, limit):
                 and bar['low'] <= min(bar['open'], bar['close']) <= max(bar['open'], bar['close']) <= bar['high']]
         sha = sha256(data).hexdigest()
     return _chart_response(symbol, spec, period, rows[-limit:], path.name, sha)
+
+
+def _index_daily_chart_rows(data, through, limit):
+    # Historical index exports can contain invalid early OHLC. The display
+    # needs a recent window, while the trading-data reader stays strict.
+    record = struct.Struct('<IIIIIfII')
+    if not data or len(data) % record.size:
+        raise ValueError('TDX_DAY_LAYOUT')
+    rows = []
+    later = None
+    for offset in range(len(data) - record.size, -1, -record.size):
+        day, opening, high, low, close, *_ = record.unpack_from(data, offset)
+        datetime.strptime(str(day), '%Y%m%d')
+        if later is not None and day >= later:
+            raise ValueError('TDX_DAY_ORDER_OR_DUPLICATE')
+        later = day
+        if day > through:
+            continue
+        if not 0 < low <= min(opening, close) <= max(opening, close) <= high:
+            raise ValueError(f'TDX_INDEX_CHART_BAD_OHLC:{day}')
+        rows.append(dict(ts=day, open=opening/100, high=high/100, low=low/100, close=close/100))
+        if len(rows) == limit:
+            break
+    return rows[::-1]
 
 
 def _chart_response(symbol, spec, period, rows, source, sha=None):

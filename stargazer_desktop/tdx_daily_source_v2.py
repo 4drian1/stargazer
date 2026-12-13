@@ -125,11 +125,20 @@ def base_records(path):
         desc=raw[pos:pos+32];name=desc[:11].split(b'\0')[0].decode('ascii')
         fields[name]=(offset,desc[16]);offset+=desc[16]
     if offset!=rlen or not {'SC','GPDM','GXRQ','ZGB','LTAG'}<=set(fields):raise ValueError('TDX_BASE_SCHEMA')
+    # The official distribution uses NUL for every row. Desktop snapshots
+    # use dBASE space and delete markers. Reject mixed or unknown encodings.
+    flags={raw[hlen+i*rlen] for i in range(count)}
+    if flags=={0}:
+        active=b'\0'
+    elif flags <= {32,42}:
+        active=b' '
+    else:
+        raise ValueError('TDX_BASE_DELETE_FLAG')
     out={}
     for i in range(count):
         record=raw[hlen+i*rlen:hlen+(i+1)*rlen]
         if record[:1]==b'*':continue
-        if record[:1]!=b' ':raise ValueError('TDX_BASE_DELETE_FLAG')
+        if record[:1]!=active:raise ValueError('TDX_BASE_DELETE_FLAG')
         def cell(k):
             start,length=fields[k];return record[start:start+length].decode('ascii').strip()
         code=cell('GPDM');market={'0':'sz','1':'sh','2':'bj'}.get(cell('SC'))
@@ -149,7 +158,12 @@ def events_by_code(path):
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'stargazer_ml/v5_hybrid/risk_r0_v1'))
     from pytdx.reader.gbbq_reader import GbbqReader
     from tdx_corporate_events_v1 import READER_SHA256
-    if sha(inspect.getfile(GbbqReader))!=READER_SHA256:raise ValueError('TDX_CORPORATE_DECODER_CHANGED')
+    if getattr(sys,'frozen',False):
+        import paths
+        decoder = paths.resource('pytdx/reader/gbbq_reader.py')
+    else:
+        decoder = inspect.getfile(GbbqReader)
+    if sha(decoder)!=READER_SHA256:raise ValueError('TDX_CORPORATE_DECODER_CHANGED')
     before=sha(path);raw=Path(path).read_bytes()
     if len(raw)<4 or len(raw)!=4+struct.unpack_from('<I',raw)[0]*29:raise ValueError('TDX_GBBQ_LAYOUT')
     table=GbbqReader().get_df(str(path))
@@ -157,6 +171,9 @@ def events_by_code(path):
     out={}
     for row in table.itertuples(index=False,name=None):
         market,code,day,category,*numbers=row
+        # The official archive includes a small cross-market fund section.
+        if market==99 and re.fullmatch(r'(?:16|51)\d{4}',code):
+            continue
         if market not in (0,1,2) or not re.fullmatch(r'\d{6}',code):raise ValueError('TDX_GBBQ_IDENTITY')
         datetime.strptime(str(day),'%Y%m%d')
         if not all(math.isfinite(float(x)) for x in numbers):raise ValueError('TDX_GBBQ_BAD_VALUE')
@@ -229,9 +246,25 @@ def normalized(frame,stem,name,base,events,p,snapshot_day):
     raw['price_basis']='TDX_RAW_WITH_EVENT_REFERENCE_CLOSE'
     return raw,qfq,applied
 
+def security_names_snapshot(hq,p):
+    named=Path(hq)/('security_names_%d.json' % p)
+    if not named.is_file():
+        return None
+    value=json.loads(named.read_bytes())
+    names=value.get('names')
+    if (value.get('source')!='TDX_SECURITY_LIST_044D' or value.get('date')!=p or
+            int(value.get('observed_at',0))//1000000!=p or not isinstance(names,dict) or not names or
+            any(not re.fullmatch(r'(?:sh|sz|bj)\d{6}',code) or not isinstance(name,str) or not name
+                for code,name in names.items())):
+        raise ValueError('TDX_SECURITY_NAMES_SNAPSHOT_INVALID')
+    return names
+
+
 def source_inventory(p):
     hq=root().parent/'T0002/hq_cache'
     meta=[hq/'base.dbf',hq/'gbbq',hq/'shs.tnf',hq/'szs.tnf',hq/'bjs.tnf',calendar_file(),source_code_path()]
+    if security_names_snapshot(hq,p) is not None:
+        meta.append(hq/('security_names_%d.json' % p))
     paths=[]
     for market in ('sh','sz','bj'):
         for f in (root()/market/'lday').glob('*.day'):
@@ -369,7 +402,7 @@ def daily_directory(project,p,_materialize=False):
             raise ValueError('TDX_DAILY_DISK_PRECHECK:运行缓存空间不足以生成日线版本'
                              '（需 %.0f MiB 预留）；请先清理可重建缓存，不留下半成品'%(reserve/1048576))
         import subprocess
-        python=Path(project)/'_dev_venv/Scripts/python.exe'
+        python=Path(os.environ.get('STARGAZER_PYTHON') or Path(project)/'_dev_venv/Scripts/python.exe')
         if not python.is_file():python=Path(project)/'rule_venv/Scripts/python.exe'
         if not python.is_file():raise ValueError('TDX_DAILY_WORKER_PYTHON_MISSING')
         proc=subprocess.run([str(python),'-B','-X','utf8',str(Path(project)/'stargazer_desktop/tdx_daily_source_v2.py'),
@@ -386,11 +419,15 @@ def daily_directory(project,p,_materialize=False):
     # 128 MiB covers a version of the current one-year native equity universe.
     budget(parent/'tdx_daily_v2',128*1024**2)
     hq=root().parent/'T0002/hq_cache'
-    names={}
-    for m in ('sh','sz','bj'):
-        names.update({m+c:n for c,n in names_from_tnf(hq/(m+'s.tnf')).items()})
+    names=security_names_snapshot(hq,p)
+    if names is None:
+        names={}
+        for m in ('sh','sz','bj'):
+            names.update({m+c:n for c,n in names_from_tnf(hq/(m+'s.tnf')).items()})
+        snapshot_day=int(datetime.fromtimestamp((hq/'shs.tnf').stat().st_mtime).strftime('%Y%m%d'))
+    else:
+        snapshot_day=p
     bases=base_records(hq/'base.dbf');events=events_by_code(hq/'gbbq')
-    snapshot_day=int(datetime.fromtimestamp((hq/'shs.tnf').stat().st_mtime).strftime('%Y%m%d'))
     if snapshot_day<p:raise ValueError('TDX_NAMES_SNAPSHOT_STALE')
     # Operational latest P may use a later local snapshot; historical rebuilds
     # retain unknown ST rather than backfilling a current name into a past label.
@@ -461,9 +498,11 @@ def read_prefix(code,p,columns=None):
             return frame if columns is None else frame[columns]
     path=day_path(code);frame,receipt=read_day(path,int(p))
     if frame.empty:raise ValueError('TDX_DAILY_PREFIX_MISSING')
-    hq=root().parent/'T0002/hq_cache';name=names_from_tnf(hq/(path.stem[:2]+'s.tnf')).get(path.stem[2:])
+    hq=root().parent/'T0002/hq_cache'
+    names=security_names_snapshot(hq,int(p))
+    name=(names.get(path.stem) if names is not None else names_from_tnf(hq/(path.stem[:2]+'s.tnf')).get(path.stem[2:]))
     bases=base_records(hq/'base.dbf');events=events_by_code(hq/'gbbq').get(path.stem,[])
-    snapshot_day=int(datetime.fromtimestamp((hq/(path.stem[:2]+'s.tnf')).stat().st_mtime).strftime('%Y%m%d'))
+    snapshot_day=int(p) if names is not None else int(datetime.fromtimestamp((hq/(path.stem[:2]+'s.tnf')).stat().st_mtime).strftime('%Y%m%d'))
     current=max(d for d in calendar_days() if d<=int(datetime.now().strftime('%Y%m%d')))
     raw,_,_=normalized(frame,path.stem,name,bases.get(path.stem),events,int(p),int(p) if int(p)==current and snapshot_day>=p else snapshot_day)
     raw.attrs['source_receipt']=dict(receipt,price_basis='TDX_RAW_WITH_EVENT_REFERENCE_CLOSE',

@@ -10,7 +10,7 @@ Step2 dev copy（闭环1：LIVE_REQUIRED_PREFIX_MISSING 逐股定位与恢复）
   无论成败都落盘 prefix_diagnostics.json——失败轮次的逐票证据不再丢失。
 - 新增 _collect_required 恢复循环：只补实际缺失票（已归档原始响应零重复请求），
   单票失败不拖死其他票；总时间预算与 LIVE_DAILY_ATTEMPTS 上限不放宽；
-  预算耗尽仍缺 → 携逐票诊断抛 LIVE_REQUIRED_PREFIX_MISSING。
+  预算耗尽仍缺 → 保留完整声明成员与逐票缺口，指数或所有目标个股未就绪才整批等待。
 - 不缩短指标历史、不借昨日结果：历史仍只来自经校验的上一完整会话。
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -110,7 +110,9 @@ def previous_source(runtime,day,codes):
             if meta['cutoff']!=P*1000000+150000:continue
             frame=pd.read_parquet(folder/'stocks.parquet')
             last=frame[frame.cutoff_index==(len(meta['days'])-1)*16+15]
-            refs={str(r.code):dict(day=P,complete=True,close=float(r.stock_close)) for r in last.itertuples()
+            # The verified feature table reconstructs close in float64.
+            # Bind it to the precision of the underlying RAW .lc5 record.
+            refs={str(r.code):dict(day=P,complete=True,close=float(np.float32(r.stock_close))) for r in last.itertuples()
                   if np.isfinite(r.stock_close) and r.stock_close>0}
             if not set(codes)<=set(refs):continue
             return folder,spec,meta,refs
@@ -274,13 +276,19 @@ def produce(runtime,codes,cutoff,output,progress):
                 folder/'raw',all_refs,P,cutoff,runtime)
             _persist_produce_diagnostics(folder,codes,spec,rounds)
             missing=sorted(set(all_refs)-set(receipts))
-            if missing:
+            if not set(index_refs)<=set(receipts) or not set(codes)&set(receipts):
                 raise ValueError('LIVE_REQUIRED_PREFIX_MISSING:'+','.join(missing))
             audit=dict(rounds[-1]['audit']) if rounds else dict(attempts=total_attempts)
             audit.update(recovery_rounds=len(rounds),attempts_total=total_attempts)
-            # Only a successful immutable collection is shared. Recovered raw
-            # responses can be reused after a failed round; no old result is READY.
-            rt.atomic_json(marker,dict(files={},receipts=receipts,failures=failures,audit=audit))
+            if missing:
+                # Keep partial math tied to the exact receipt set. A later
+                # attempt may recover more members without reusing that math.
+                key=rt.digest({c:p['sha256'] for c,p in receipts.items()})[:24]
+                folder=folder/('partial_'+key)
+                folder.mkdir(exist_ok=True)
+            else:
+                rt.atomic_json(marker,dict(files={},receipts=receipts,failures=failures,audit=audit))
+        available_candidates=sorted(set(codes)&set(receipts))
         def current(code):
             proof=receipts[code];body=Path(proof['reference']).read_bytes()
             if sha(body)!=proof['sha256']:raise ValueError('LIVE_RAW_SHA')
@@ -307,9 +315,11 @@ def produce(runtime,codes,cutoff,output,progress):
                 if [st.st_size,st.st_mtime_ns]!=version:raise ValueError('LIVE_RAW_VERSION_CHANGED')
             with np.load(folder/'context.npz',allow_pickle=False) as z:
                 returns={f:z['ret'+str(f)].copy() for f in (5,15)}
-            cache=NativeIntradayCache.restore(rt.read_json(folder/'context.json'),returns,codes,current,history)
+            meta=rt.read_json(folder/'context.json')
+            cache=NativeIntradayCache.restore(meta,returns,
+                sorted(set(available_candidates)&set(meta['receipts'])),current,history)
         else:
-            cache=NativeIntradayCache(days,cutoff,old['boards'],codes,refs,current,history)
+            cache=NativeIntradayCache(days,cutoff,old['boards'],available_candidates,refs,current,history)
             rt.check_budget(runtime,16*1024**2)
             rt.atomic_json(folder/'context.json',cache.common_metadata())
             np.savez_compressed(folder/'context.npz',ret5=cache.returns[5],ret15=cache.returns[15])
@@ -317,7 +327,6 @@ def produce(runtime,codes,cutoff,output,progress):
                       for p in receipts.values()}
             rt.atomic_json(context_marker,dict(math_key=context_key,raw_versions=versions,
                 files={n:rt.native.sha(folder/n) for n in ('context.json','context.npz')}))
-        if not set(codes)<=set(cache.receipts):raise ValueError('LIVE_CANDIDATE_PREFIX_MISSING')
         # Persist only selective technical rows. Later plan changes reuse all
         # raw/context inputs and already-computed observed leaders.
         detail=folder/'details.parquet';proof=detail.with_suffix('.sha256')
@@ -357,5 +366,5 @@ def produce(runtime,codes,cutoff,output,progress):
         capture.save('source_manifest.json',json.dumps(dict(contract=CONTRACT,cutoff=cutoff,
             previous=str(previous),board_count=len(old['boards']),declared=len(cache.codes),
             supplied=len(cache.receipts),audit=audit,cache_audit=cache.audit,failures=cache.failures,
-            receipts=receipts),ensure_ascii=False).encode())
+            receipts=receipts,missing_codes=sorted(set(refs)-set(cache.receipts))),ensure_ascii=False).encode())
         return snap,cache,capture,failures

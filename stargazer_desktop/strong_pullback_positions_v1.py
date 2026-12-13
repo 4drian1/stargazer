@@ -83,7 +83,8 @@ def apply_fill(old,fill,calendar,now,origin=None):
 
 
 def origin(base,alert_id):
-    alerts=json.loads((base/'strong_sector/alerts.json').read_bytes())
+    from strong_alert_history_v1 import read
+    alerts=read(base/'strong_sector')
     alert=alerts.get(alert_id)
     if not alert:raise ValueError('LINKED_ALERT_NOT_FOUND')
     for path in (base/'strong_sector/pools').glob('*.json'):
@@ -114,8 +115,8 @@ def register(app):
                     link=origin(base,body['alert_id']) if body.get('alert_id') else None
                     f={k:body.get(k) for k in ('id','code','action','price','shares','time')}
                     value=apply_fill(value,f,sorted(map(int,calendar)),datetime.now(),link);save(base,value)
-            alerts_file=base/'strong_sector/alerts.json'
-            alerts=json.loads(alerts_file.read_bytes()) if alerts_file.exists() else {}
+            from strong_alert_history_v1 import read
+            alerts=read(base/'strong_sector')
             return jsonify(ok=True,positions=list(value['positions'].values()),
                 alerts=[dict(id=k,code=v['code'],name=v['packet'].get('name'),time=v['packet']['asof']) for k,v in alerts.items()],
                 note='仅登记你已实际成交的价格和股数；提醒不等于成交，程序不下单。')

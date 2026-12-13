@@ -41,7 +41,8 @@ def run_freeze(snap, rule, P, D, selection, run):
             reference_close_basis=basis,
             source_date=P, available_at='%s092500' % D,
             board_source='boards@snapshot(single-date limitation)',
-            history_days=row['history_days']))
+            history_days=row['history_days'],
+            **({'zones':zone['zones']} if zone.get('zones') else {})))
     freeze = dict(
         contract='RULES_LAB_FREEZE_V1', day=D, observation_day=P,
         rule_ref=ref, rule_sha256=rule['sha256'],

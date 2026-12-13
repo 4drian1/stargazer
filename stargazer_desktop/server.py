@@ -284,6 +284,10 @@ def chat():
         notifier.broadcast({"type": "tool", "name": name, "args": args,
                             "time": dt.datetime.now().strftime("%H:%M:%S")})
 
+    from golden_stock_analysis import golden_question_targets
+    golden_query = golden_question_targets(msg) is not None
+    if golden_query and not _brain_lock.acquire(timeout=2):
+        return jsonify({"reply": "助手仍在处理上一条请求，请稍后重试黄金分割位查询。", "tools": []})
     try:
         with _brain_lock:
             from plan_board_change_v1 import try_sector_change
@@ -310,6 +314,9 @@ def chat():
             reply = get_brain().chat(msg, on_tool=on_tool)
     except Exception as e:
         reply = f"对话失败: {e}" if isinstance(e, ValueError) else f"对话失败（{type(e).__name__}）"
+    finally:
+        if golden_query:
+            _brain_lock.release()
     return jsonify({"reply": reply, "tools": tools_seen})
 
 
@@ -796,15 +803,31 @@ def api_strong_pool_board():
     if (pool.get('constituent_versions') or {}).get(name) == 'PENDING':
         return jsonify({'ok': True, 'board': name, 'status': 'CONSTITUENTS_PENDING',
                         'reason': '成分待准备', 'rows': []})
+    from strong_pool_display_v1 import nearby_observation_zones
+    from strong_sector_watch_v1 import root as strong_pool_root
+    from strong_touch_lane_v1 import latest_quotes
+    from zoneinfo import ZoneInfo
+    now = dt.datetime.now(ZoneInfo('Asia/Shanghai')).replace(tzinfo=None)
+    recent_quotes = latest_quotes(strong_pool_root() / 'touch', now)
     rows = []
     for row in pool.get('rows') or []:
         if name not in (row.get('boards') or []):
             continue
-        zones = ['%.4f–%.4f' % (float(p['lower']), float(p['upper']))
-                 for p in (row.get('positions') or [])[:4]
-                 if isinstance(p.get('lower'), (int, float)) and isinstance(p.get('upper'), (int, float))]
+        quote = recent_quotes.get(row.get('code'), {})
+        reference = quote.get('price') or row.get('reference_close')
+        nearby = nearby_observation_zones(row.get('positions') or [], reference)
+        zones = ['%.4f–%.4f' % (lower, upper) for _, lower, upper in nearby]
+        if nearby:
+            zone_note = '参考价在带内' if any(lo <= reference <= hi for _, lo, hi in nearby) else None
+        elif row.get('positions'):
+            zone_note = '参考价附近暂无合格观察区'
+        else:
+            zone_note = '尚无已核验黄金地图'
         rows.append(dict(code=row.get('code'), name=row.get('name'), pool=row.get('pool'),
-                         observe_zones=zones, map_known_before_open=row.get('map_known_before_open')))
+                         observe_zones=zones, observation_note=zone_note, observation_reference=reference,
+                         observation_reference_source='LIVE_QUOTE_CACHE' if quote.get('price') else 'POOL_REFERENCE_CLOSE',
+                         observation_reference_ts=quote.get('time') or pool.get('data_date'),
+                         map_known_before_open=row.get('map_known_before_open')))
     return jsonify({'ok': True, 'board': name, 'status': 'READY', 'rows': rows,
                     'pool_rows_sha256': pool.get('rows_sha256'),
                     'data_date': pool.get('data_date'), 'observation_date': pool.get('observation_date'),
@@ -1002,13 +1025,13 @@ def api_risk_outlook_latest():
         except (KeyError, TypeError, ValueError):
             continue
         facts['overview.quote.'+name] = dict(price=price, asof=int(row['time']), day_low=row.get('day_low'))
-    sections = (latest.get('analysis') or {}).get('sections') or {}
     board_asof, boards = risk_outlook_v1.overview_boards(now)
     flow, flow_pending = _overview_flow(now, latest.get('board_flow'))
-    return jsonify({key: latest.get(key) for key in ('asof', 'mode', 'status', 'text', 'reason')} |
-                   {'lower_watch': lower_watch, 'indices': overview_cards(facts, cutoff, fixed=maps),
+    return jsonify({key: latest.get(key) for key in ('asof', 'mode', 'status', 'reason')} |
+                   {'text': risk_outlook_v1.overview_text(latest),
+                    'lower_watch': lower_watch, 'indices': overview_cards(facts, cutoff, fixed=maps),
                     'boards': boards, 'board_asof': board_asof, 'flow': flow, 'flow_pending': flow_pending,
-                    'explanation': str(sections.get('market') or '')[:120]
+                    'explanation': risk_outlook_v1.overview_explanation(latest)
                     if str(cutoff or '').startswith(now.strftime('%Y%m%d')) else ''})
 
 
@@ -1031,6 +1054,74 @@ def api_joint_shadow_state():
 def api_postclose_risk_state():
     import postclose_risk_runtime
     return jsonify(postclose_risk_runtime.state())
+
+
+@app.route('/api/market_data/state')
+def api_market_data_state():
+    """统一数据目录：实际读取路径、各源最新交易日、缺口与失败原因。"""
+    import market_data_config_v1 as mcfg
+    import postclose_data_update_v1 as upd
+    import tdx_daily_source_v2
+    from tdx_supply_v1 import latest_aligned_index_session
+    st = upd.load_state()
+    if _market_update_lock.locked() or upd.is_running():
+        st = dict(st, running=True)
+    elif st.get('running'):
+        st = dict(st, running=False, status='INTERRUPTED')
+    try:
+        day = upd.target_day()
+    except Exception:
+        day = None
+    gaps = None
+    data_asof = None
+    if day:
+        try:
+            data_asof = latest_aligned_index_session(tdx_daily_source_v2.root(), day)
+        except (OSError, ValueError):
+            pass
+        try:
+            gaps = upd.gap_report(day)
+        except Exception as exc:
+            gaps = {'error': '%s:%s' % (type(exc).__name__, str(exc)[:120])}
+    return jsonify(dict(
+        configured=mcfg.configured(),
+        root=str(mcfg.market_root()), vipdoc=str(tdx_daily_source_v2.root()),
+        update_vipdoc=str(mcfg.vipdoc_root()),
+        hq_cache=str(mcfg.hq_cache_root()), ths=str(mcfg.market_root() / 'ths'),
+        target_day=day, data_asof=data_asof, state=st, gaps=gaps))
+
+
+_market_update_lock = threading.Lock()
+
+
+@app.route('/api/market_data/update', methods=['POST'])
+def api_market_data_update():
+    """更新通达信行情及当前关注板块，重复点击复用同一任务。"""
+    import postclose_data_update_v1 as upd
+    import market_data_config_v1 as mcfg
+    import tdx_daily_source_v2
+    if tdx_daily_source_v2.root().resolve() != mcfg.vipdoc_root().resolve():
+        return jsonify(dict(ok=False, status='DATA_READ_WRITE_ROOT_MISMATCH')), 409
+    boards = _strong_pool_boards()
+    def work():
+        try:
+            upd.run(boards=boards, with_catalog=False)
+        except Exception:
+            import traceback
+            doc = upd.load_state()
+            doc.update(running=False, status='FAILED', fatal=traceback.format_exc()[-600:])
+            upd.save_state(doc)
+        finally:
+            _market_update_lock.release()
+    if upd.is_running() or not _market_update_lock.acquire(blocking=False):
+        st = upd.load_state()
+        return jsonify(dict(ok=False, status='ALREADY_RUNNING', started_at=st.get('started_at')))
+    try:
+        threading.Thread(target=work, name='market-data-update', daemon=True).start()
+    except RuntimeError:
+        _market_update_lock.release()
+        raise
+    return jsonify(dict(ok=True, status='STARTED'))
 
 
 @app.route('/api/joint-shadow/run', methods=['POST'])

@@ -6,6 +6,7 @@
   - 冻结任务只引用 id@version + sha256，旧版本可随时重放。
 """
 from __future__ import annotations
+from rules_lab.paths import path_ref, resolve_ref
 
 import copy
 import hashlib
@@ -113,7 +114,7 @@ def import_rule(path, *, version=None):
     draft = prepare(raw, status='DRAFT', version=version)
     written = _write_draft(draft)
     index = _read_index()
-    index.setdefault('drafts', {})[draft['rule_id']] = str(written.relative_to(ROOT))
+    index.setdefault('drafts', {})[draft['rule_id']] = path_ref(written)
     _write_index(index)
     return dict(draft=str(written), rule_id=draft['rule_id'], sha256=content_sha(draft))
 
@@ -151,7 +152,7 @@ def build_from_form(payload):
     ))
     written = _write_draft(rule)
     index = _read_index()
-    index.setdefault('drafts', {})[rid] = str(written.relative_to(ROOT))
+    index.setdefault('drafts', {})[rid] = path_ref(written)
     _write_index(index)
     return dict(draft=str(written), rule_id=rid, sha256=content_sha(rule))
 
@@ -177,14 +178,14 @@ def edit(rule_id, changes, *, base_ref=None):
     else:
         index = _read_index()
         ref = index.get('drafts', {}).get(rule_id)
-        base = read_json(ROOT / ref) if ref else get(rule_id)
+        base = read_json(resolve_ref(ref)) if ref else get(rule_id)
     draft = prepare(base, status='DRAFT')
     for dotted, value in changes.items():
         _set_path(draft, dotted, value)
     contract.validate_rule(draft)
     written = _write_draft(draft)
     index = _read_index()
-    index.setdefault('drafts', {})[rule_id] = str(written.relative_to(ROOT))
+    index.setdefault('drafts', {})[rule_id] = path_ref(written)
     _write_index(index)
     return dict(draft=str(written), rule_id=rule_id, sha256=content_sha(draft),
                 changes=changes)
@@ -199,12 +200,12 @@ def _next_version(rule_id):
     return 'v%d' % (max(found) + 1 if found else 1)
 
 
-def publish(rule_id, *, version=None, registered=None):
+def publish(rule_id, *, version=None, registered=None, consume_draft=False):
     index = _read_index()
     ref = index.get('drafts', {}).get(rule_id)
     if not ref:
         raise RuleError('NO_DRAFT:' + rule_id)
-    draft = read_json(ROOT / ref)
+    draft = read_json(resolve_ref(ref))
     version = version or _next_version(rule_id)
     target = _published() / ('%s@%s.json' % (rule_id, version))
     if target.is_file():
@@ -219,6 +220,8 @@ def publish(rule_id, *, version=None, registered=None):
     atomic_write_json(target, rule)
     index.setdefault('latest', {})[rule_id] = version
     index.setdefault('versions', {}).setdefault(rule_id, []).append(version)
+    if consume_draft:
+        index['drafts'].pop(rule_id)
     _write_index(index)
     return dict(file=str(target), ref='%s@%s' % (rule_id, version),
                 sha256=rule['sha256'])
@@ -251,7 +254,7 @@ def list_rules():
         rule = read_json(p)
         out.append(dict(ref='%s@%s' % (rule['rule_id'], rule['version']),
                         title=rule['title'], sha256=rule.get('sha256'),
-                        status=rule['status'], file=str(p.relative_to(ROOT))))
+                        status=rule['status'], file=path_ref(p)))
     return dict(contract='RULES_LAB_RULE_LIST_V1', latest=index.get('latest', {}),
                 drafts=index.get('drafts', {}), published=out)
 

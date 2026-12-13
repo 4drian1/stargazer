@@ -5,16 +5,7 @@
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-_GREEN = Path(__file__).resolve().parents[3] / 'stargazer_ml' / 'v5_hybrid' / 'green_common_profile'
-_VENDOR = Path(__file__).resolve().parent / 'vendor'
-for _p in (str(_GREEN), str(_VENDOR)):    # 包内 vendor 优先，主仓库兜底
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-from golden_ladder_v3 import wave_levels  # noqa: E402
+from full.vendor.golden_ladder_v3 import wave_levels
 
 
 def confirmed_wave(daily_rows, lookback=60, confirm=2):

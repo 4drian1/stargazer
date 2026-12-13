@@ -47,7 +47,7 @@ def build_panel(rule_ref, p_days, factor_names):
         for code in sel['accepted']:
             srow = sel['rows'][code]
             env = {c['field']: c.get('actual') for c in srow.get('conditions', [])}
-            fac = compute_selection_factors(snap.daily[code], rule['zone'])
+            fac = compute_selection_factors(snap.daily_asof(code, int(p)), rule['zone'])
             for k, v in fac.items():
                 env.setdefault(k, v)
             from rules_lab.safe_expr import evaluate_formula
@@ -178,6 +178,12 @@ def mine(rule_ref, factor_names=None, p_days=None, purge=1, max_k=3):
         p_days = [int(d) for d in cal if int(d) <= int(man['p_day'])][-5:]
     p_days = [int(d) for d in p_days]
     panel, labels = build_panel(rule_ref, p_days, factor_names)
+    if len(p_days)==1:
+        day=p_days[0]
+        results=[dict(factor=f,rank_ic=daily_ic(panel,labels,day,f)) for f in factor_names]
+        return dict(ok=True,mode='SINGLE_DAY_EXPLORATION',rule_ref=rule_ref,day=day,
+                    factors=results,folds=[],candidates=[],
+                    note='仅当日截面探索；未来收益未成熟时IC为空，不训练、不晋级、不视为样本外验证。')
     labeled = sorted(d for d in p_days if labels.get(d) and any(v is not None for v in labels[d].values()))
     if len(labeled) < 4:
         return dict(ok=False, error='LABELED_DAYS_INSUFFICIENT(%d<4)' % len(labeled),

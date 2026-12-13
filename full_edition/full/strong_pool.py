@@ -8,11 +8,12 @@ from statistics import median
 from threading import Lock
 
 from rules_lab.paths import ROOT, atomic_write_json, read_json
+from rules_lab.settings import SETTINGS
 
 ZONE = timezone(timedelta(hours=8))
 PROD_DATA = Path(os.environ.get('STARGAZER_PROD_DATA') or ROOT.parents[1]/'stargazer_desktop/dist/data')
 PROD_ROOT = PROD_DATA/'postclose_risk/strong_sector'
-STORE = ROOT/'data'
+STORE = SETTINGS.config_dir
 CONTRACT = 'STRONG_SECTOR_PULLBACK_OBSERVATION_20261104_V1'
 LOCK = Lock()
 ALIASES = {'pcb':'PCB概念','cpo':'共封装光学(CPO)','存储':'存储芯片','煤炭':'煤炭概念',
@@ -256,6 +257,14 @@ def prepare(now=None):
 
 
 def _memberships(boards):
+    from full.market_data import get_provider
+    provider=get_provider()
+    if provider.name=='snapshot':
+        exported=provider.receipt.get('board_memberships',{})
+        missing=[b for b in boards if b not in exported]
+        if missing:
+            raise ValueError('快照缺少已选板块成分：'+','.join(missing))
+        return {b:exported[b]['members'] for b in boards},{b:exported[b]['metadata'] for b in boards}
     members, info = {}, {}
     catalog = _catalog()
     for board in boards:

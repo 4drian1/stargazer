@@ -32,7 +32,7 @@ def _risk_lane_wait(plan=None, cutoff=None):
     status = latest.get('status')
     reason = str(latest.get('reason') or '')
     if status == 'SOURCE_PENDING':
-        return '供给未完成：完整板块实时上下文未接入；个股Pyxis未计算'
+        return '同截止五分钟数据未齐；个股Pyxis等待核验'
     if status == 'EVIDENCE_FAILED':
         if 'TimeoutExpired' in reason or 'RISK_WORKER_TIMEOUT' in reason:
             return '计算超时：个股Pyxis任务超出时限；价格与规则独立运行'
@@ -308,10 +308,30 @@ def report(bulletin,plan,result,quotes,positions,previous=None,sector_events=Non
     wait_text = _risk_lane_wait(plan, asof)
     for row in plan.get('rows',[]) if int(plan.get('monitor_date',0))==asof//1000000 else []:
         code=row['code'];signal=(result.get('rows') or {}).get(code) or {};q=quotes.get(code) or {}
+        rule=row.get('entry_rule') or {}
         p=q.get('price');node=signal.get('node') or signal.get('next_lower_node')
+        level_label='黄金位'
+        levels=rule.get('levels') or []
+        no_execution_band=rule.get('policy')=='GOLDEN_RESONANCE_CROSSDAY_V4' and not levels
         if not finite(node):
-            levels=(row.get('entry_rule') or {}).get('levels') or []
             node=min(levels,key=lambda n:abs(n-p)) if levels and finite(p) else None
+            if no_execution_band and finite(p):
+                bands=(rule.get('observation_map') or {}).get('bands') or []
+                supports=[b['lower'] for b in bands if finite(b.get('lower')) and 0<b['lower']<=p]
+                if supports:
+                    node=max(supports)
+                    level_label='地图观察位'
+        status_text=None
+        reason=str(signal.get('reason') or '')
+        if 'RULE_SOURCE_FINGERPRINT_MISMATCH' in reason:
+            status_text='规则版本校验失败'
+            if no_execution_band:status_text+='；暂无执行共振位'
+        elif no_execution_band:
+            status_text='暂无执行共振位'
+        elif signal.get('status') in ('DATA_INSUFFICIENT','EVENT_FAILED'):
+            status_text='盘中指标待核验'+('（'+reason[:100]+'）' if reason else '')
+        elif not signal:
+            status_text=wait_text or '同截止分钟与风险证据未就绪'
         indicators = signal.get('comparisons') or {}
         indicator_text = None
         if indicators.get('status') == 'AVAILABLE' and indicators.get('asof') == result.get('event_cutoff'):
@@ -322,10 +342,10 @@ def report(bulletin,plan,result,quotes,positions,previous=None,sector_events=Non
             if numbers:
                 indicator_text = '5分钟低点试算 ' + stamp(indicators['asof']) + ' ' + '/'.join(numbers)
         packet['plans'].append(dict(code=code,name=row.get('name'),price=p,level_lower=node,level_upper=node,
-            level_label='黄金位',distance=(p-node)/node if finite(p) and finite(node) and node>0 else None,
+            level_label=level_label,distance=(p-node)/node if finite(p) and finite(node) and node>0 else None,
             status=signal.get('status','UNKNOWN'),votes=(signal.get('combination') or {}).get('votes'),
             indicator_text=indicator_text,
-            status_text=None if signal else (wait_text or '正常未知：同截止分钟与风险证据未就绪')))
+            status_text=status_text))
     states={}
     for name in ['sse','cyb']:
         quote=facts.get('market.'+name) or {};price=value('market.'+name+'.price')
@@ -438,10 +458,10 @@ def report(bulletin,plan,result,quotes,positions,previous=None,sector_events=Non
         advice_verified=bulletin.get('status')=='READY' and bool(bulletin.get('analysis')),
         advice_text=sections.get('plan'))
     if sector_events is None:
-        import json
+        from strong_alert_history_v1 import read
         from strong_sector_watch_v1 import root
         try:
-            alerts=json.loads((root()/'alerts.json').read_bytes())
+            alerts=read(root(),asof//1000000)
             end=int(observed_at.strftime('%Y%m%d%H%M%S')) if observed_at is not None else asof
             start=(previous or {}).get('observed_asof',asof//1000000*1000000)
             board_names={b['name'] for b in plan.get('boards',[])}

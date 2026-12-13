@@ -70,6 +70,13 @@ def reconcile(now, names):
                 and ((maps[name]['nearby'] or {}).get('following') is not None or maps[name].get('risk_support'))]
         if live:
             work[current] = list(dict.fromkeys(work.get(current, []) + live))
+    # Enrich legacy maps at their original cutoff without resetting the stored trigger.
+    for name in names:
+        old = maps.get(name) or {}
+        if old and not old.get('short_wave_levels'):
+            members = work.setdefault(old['asof'], [])
+            if name not in members:
+                members.append(name)
     for cutoff, members in work.items():
         evidence = archived_price_overlay(cutoff, overview=True)
         with _lock:
@@ -83,7 +90,11 @@ def reconcile(now, names):
                 old = state['maps'].get(name) or {}
                 if actual < old.get('asof', 0):
                     continue
-                nearby = nearby_levels(name, row.get('short_wave_levels') or [], row.get('last_close'))
+                short = row.get('short_wave_levels') or []
+                if actual == old.get('asof') and short and not old.get('short_wave_levels'):
+                    old['short_wave_levels'] = short
+                    changed = True
+                nearby = nearby_levels(name, short, row.get('last_close'))
                 postclose_publish = (cutoff == postclose and name in pending
                                      and old.get('selection_day', 0) < requested and state['requested_day'] == requested)
                 if postclose_publish:
@@ -99,7 +110,7 @@ def reconcile(now, names):
                     selection_day = old['selection_day']
                 state['maps'][name] = dict(asof=actual, selection_day=selection_day,
                     close=row.get('last_close'), session_low=row.get('session_low'),
-                    nearby=nearby, source=row.get('source_verification'),
+                    nearby=nearby, short_wave_levels=short, source=row.get('source_verification'),
                     risk_support=(row.get('critical_position') or {}).get('lower'),
                     risk_active=False if postclose_publish else old.get('risk_active', False),
                     risk_day=None if postclose_publish else old.get('risk_day'),

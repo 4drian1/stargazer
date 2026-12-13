@@ -32,7 +32,7 @@ def failure_details(error, stage):
 
 def execute(body):
     from joint_shadow_service_v1 import verify_fingerprints
-    expected=json.loads(gzip.decompress((HERE/'live_monitor_fingerprints_20261113_v227_flow.json.gz').read_bytes()))
+    expected=json.loads(gzip.decompress((HERE/'live_monitor_fingerprints_20261126_v242_flow.json.gz').read_bytes()))
     mismatch,ok=verify_fingerprints(expected)
     if not ok:raise ValueError('RUNTIME_FINGERPRINT_MISMATCH:'+','.join(mismatch))
     cutoff=int(body['cutoff']);day=cutoff//1000000
@@ -49,7 +49,7 @@ def execute(body):
     import hashlib
     population=hashlib.sha256(json.dumps(codes).encode()).hexdigest()[:12]
     suffix='_r%d' % attempt if attempt else ''
-    folder=root/f'run_{day}_{cutoff%1000000}_intraday_native5m_{kernel()[:16]}_{population}{suffix}'
+    folder=root/f'run_{day}_{cutoff%1000000}_intraday_native5m_p2_{kernel()[:16]}_{population}{suffix}'
     result_file=folder/'intraday_result.json'
     if result_file.exists():
         cached=json.loads(result_file.read_bytes())
@@ -74,7 +74,15 @@ def execute(body):
         import rebuild_features_v1 as frozen
         requests=[dict(code=c,P=snapshot.days[-2],E=day,cutoff_ts=cutoff) for c in codes
             if c in snapshot.stock_minutes and any(c in m for m in snapshot.boards.values())]
-        if not requests:raise ValueError('NO_CURRENT_CANDIDATE_CONTEXT')
+        records={code:dict(status='EVIDENCE_INSUFFICIENT',
+            reason=failures.get(code,'CURRENT_CONTEXT_UNBOUND')) for code in codes}
+        missing_members=sorted({c for members in snapshot.boards.values() for c in members}-set(snapshot.stock_minutes))
+        if not requests:
+            value=dict(cutoff=cutoff,records=records,requested_codes=codes,
+                missing_shared_members=missing_members,completed_at=now_stamp(),
+                automatic_trading=False,llm_called=False)
+            capture.save('intraday_result.json',json.dumps(value,ensure_ascii=False).encode())
+            return value
         progress(stage='BUILD_FEATURES', done=0, total=len(requests))
         frame,x232,x266,_=build_features(snapshot,requests,feature_cache=feature_cache)
         memory_guard()
@@ -84,7 +92,7 @@ def execute(body):
             for m,x in [(frozen.MODEL_232,x232),(frozen.MODEL_266,x266)]]
         required=['stock_day_return_raw','context_sector_mean_return_loo_raw','sse_15m_day_return_prev_close',
             'cyb_15m_day_return_prev_close','new_sse_golden_position']
-        bycode={r['code']:r for r in plan['rows']};records={}
+        bycode={r['code']:r for r in plan['rows']}
         for i,request in enumerate(requests):
             code=request['code'];row=frame.iloc[i]
             if not row[required].notna().all():
@@ -96,10 +104,8 @@ def execute(body):
             reasons=_risk_evidence_incomplete(pack)
             records[code]=dict(status='AVAILABLE' if not reasons else 'EVIDENCE_INSUFFICIENT',
                 reasons=reasons,context=pack.risk_context,asof_ts=cutoff,trading_days=list(map(int,snapshot.days)))
-        for code in codes:
-            records.setdefault(code,dict(status='EVIDENCE_INSUFFICIENT',reason=failures.get(code,'CURRENT_CONTEXT_UNBOUND')))
         value=dict(cutoff=cutoff,records=records,requested_codes=codes,source_membership='ARCHIVED_OBSERVED_NOW_NOT_HISTORICAL_PIT',
-            completed_at=now_stamp(),automatic_trading=False,llm_called=False)
+            missing_shared_members=missing_members,completed_at=now_stamp(),automatic_trading=False,llm_called=False)
         capture.save('intraday_result.json',json.dumps(value,ensure_ascii=False,allow_nan=False).encode())
         return value
     except Exception as error:

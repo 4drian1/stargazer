@@ -29,12 +29,36 @@ def make_event(row, quote, observed, boards, source):
 
 
 def first_card(event):
+    if event.get('kind', '').startswith('STRUCTURE_'):
+        if event['kind'] == 'STRUCTURE_INDEX_RISK':
+            return dict(title=event['code']+' · 大盘结构风险',
+                        body=f"{event['period']}分钟顶分型；端点{event['endpoint_at']}；确认{event['at']}\n"
+                             f"黄金压力{event['lower']:.4f}—{event['upper']:.4f}\n{event['note']}",
+                        includes_indicators=False)
+        names = dict(STRUCTURE_OBSERVATION='可能形成买点，留意观察', STRUCTURE_FIRST_TRIAL='一买试探',
+                     STRUCTURE_BUY_POINT='二买策略回踩买点', STRUCTURE_INVALIDATED='本轮结构失效')
+        title = event['code'] + ' ' + (event.get('name') or '') + ' · ' + names.get(event['kind'], '结构更新')
+        fifteen = event.get('periods', {}).get('15', {})
+        qualification = event.get('daily_qualification') or {}
+        lines = [title, f"确认时刻：{event['at']}；端点：{event.get('endpoint_at') or '见结构记录'}",
+                 f"确认价：{event['price']:.4f}；确认时：{event['note'].replace('当前', '')}",
+                 f"最新报价：{event.get('current_price', event['price']):.4f}；"
+                 + ('当前在冻结黄金带内' if event.get('current_in_band', event['in_band']) else '当前不在黄金带内'),
+                 f"触发方式：{event.get('method') or '首底观察'}；规则：{event['rule_ref']}",
+                 '用户策略名称，非已认证正式缠论趋势背驰一买。',
+                 '日线：'+('近似底部候选，非已认证日线底分型' if qualification.get('candidate') else '已收盘底分型资格'),
+                 '1分钟：未接入/缺数；5分钟：已收盘；15分钟截至：'+str(fifteen.get('last_at') or '缺数')+'，仅辅助证据。',
+                 '实际执行仍需核对当前绿盘及冻结黄金带，不追旧提醒价。']
+        return dict(title=title, body='\n'.join(lines), includes_indicators=False)
     indicator = event.get('indicator') or {}
     card = strong_touch(dict(code=event['code'],name=event['name'],board='、'.join(event['boards']),
                             touch_quote_at=event['at'],level_lower=event['lower'],level_upper=event['upper'],
                             price=event['price'],priority_label=event['priority'],recorded_touch=True,
                             next_lower_band=event['next_band'],period_pairs=indicator.get('periods')))
-    return dict(title=f"Stargazer 完整版 · {event['code']} {card['title']}",body=card['body'],
+    body = card['body']
+    if event.get('rule_ref'):
+        body += f"\n来源：{event['source']} · {event['rule_ref']}\n条件：{event['condition']}"
+    return dict(title=f"Stargazer 完整版 · {event['code']} {card['title']}",body=body,
                 includes_indicators=bool(indicator.get('periods')))
 
 
@@ -79,7 +103,7 @@ def _live_five(minutes, quote, day, cutoff):
 
 
 def compute_indicators(event):
-    from tdx_native_reader_v1 import parse_lc5, validate_day, grid_5min
+    from tdx_native_reader_v1 import validate_day, grid_5min
     from strong_low_indicators_v1 import pair
     directory = str(ROOT.parents[1]/'stargazer_ml/v5_hybrid/green_common_profile')
     if directory not in sys.path:
@@ -94,16 +118,18 @@ def compute_indicators(event):
         raise ValueError('CALENDAR_UNAVAILABLE')
     previous = days[-1]
     code = event['code']
-    venue = 'sh' if code.startswith(('60','68')) else 'sz'
-    file = tdx.vipdoc_root()/venue/'fzline'/(venue+code+'.lc5')
+    from full.market_data import get_provider
     grouped = {}
-    for bar in parse_lc5(file.read_bytes()):
+    for raw_bar in get_provider().minute_history(code,day*1000000):
+        bar=dict(raw_bar,day=raw_bar['ts']//1000000,raw_volume=raw_bar.get('raw_volume',raw_bar.get('volume')))
         if bar['day'] in days:
             grouped.setdefault(bar['day'],[]).append(bar)
     verified = {d:rows for d,rows in grouped.items() if validate_day(rows,d)['eligible']}
     if previous not in verified or abs(verified[previous][-1]['close']-event['quote']['prev'])>.011:
         raise ValueError('PREVIOUS_DAY_5M_UNVERIFIED')
     history = _five([b for d in days[-5:] for b in verified.get(d,[])])
+    if get_provider().name!='tdx':
+        raise ValueError('当前数据源未提供已核验的盘中分钟供应')
     raw,_url = fetch(code)
     raw_rows = json.loads(raw)
     if not isinstance(raw_rows,list):

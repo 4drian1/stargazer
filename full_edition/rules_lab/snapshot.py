@@ -12,24 +12,25 @@ from pathlib import Path
 from .paths import SNAPSHOT, read_json
 
 
-def _load_gz(name):
-    p = SNAPSHOT / name
+def _load_gz(name, directory=None):
+    p = (directory or SNAPSHOT) / name
     if not p.is_file():
         raise RuntimeError('SNAPSHOT_MISSING:' + str(p))
     return json.loads(gzip.decompress(p.read_bytes()).decode('utf-8'))
 
 
 class Snapshot:
-    def __init__(self, *, cutoff=None, daily_only=False):
-        self.manifest = read_json(SNAPSHOT / 'snapshot_manifest.json')
+    def __init__(self, *, cutoff=None, daily_only=False, directory=None):
+        directory=Path(directory or SNAPSHOT)
+        self.manifest = read_json(directory / 'snapshot_manifest.json')
         if self.manifest.get('contract') != 'RULES_LAB_SNAPSHOT_MANIFEST_V1':
             raise RuntimeError('SNAPSHOT_CONTRACT_MISMATCH')
         self.fingerprint = self.manifest['snapshot_fingerprint']
         self.cutoff = int(cutoff) if cutoff else None
 
-        d = _load_gz('daily.json.gz')
-        m = {'columns': [], 'days': {}} if daily_only else _load_gz('minutes.json.gz')
-        ce = _load_gz('corporate_events.json.gz')
+        d = _load_gz('daily.json.gz',directory)
+        m = {'columns': [], 'days': {}} if daily_only else _load_gz('minutes.json.gz',directory)
+        ce = _load_gz('corporate_events.json.gz',directory)
         self.daily_columns = d['columns']
         self.minute_columns = m['columns']
         self.price_basis = d.get('price_basis')
@@ -55,16 +56,16 @@ class Snapshot:
             code: [tuple(x) for x in rows if self.cutoff is None or x[0] <= self.cutoff]
             for code, rows in ce.get('events', {}).items()
         }
-        cal = read_json(SNAPSHOT / 'calendar.json')
+        cal = read_json(directory / 'calendar.json')
         self.calendar = [int(x) for x in cal['days']
                          if self.cutoff is None or int(x) <= self.cutoff]
         self.calendar_source = cal['source']
         self.calendar_cross_check = cal['cross_check']
-        self.boards = read_json(SNAPSHOT / 'boards.json')
-        self.reference_pool = read_json(SNAPSHOT / 'reference_pool.json')
+        self.boards = read_json(directory / 'boards.json')
+        self.reference_pool = read_json(directory / 'reference_pool.json')
         self.limitations = self.manifest.get('limitations', [])
         self.coverage = self.manifest.get('coverage', {})
-        self._file = str(SNAPSHOT)
+        self._file = str(directory)
 
     # ------------------------------------------------------------ 日历
     def prev_trading_day(self, day):
@@ -122,4 +123,8 @@ class Snapshot:
 
 
 def open_snapshot(cutoff=None, *, daily_only=False) -> Snapshot:
+    from full.market_data import config,get_provider
+    if config().get('source')=='snapshot':
+        provider=get_provider()
+        return Snapshot(cutoff=cutoff,daily_only=daily_only,directory=provider.path)
     return Snapshot(cutoff=cutoff,daily_only=daily_only)

@@ -1,8 +1,4 @@
-"""完整版运行路径：任何写操作只落在 full_edition 内（D 盘）。
-
-与 rules_lab v1.1 同一隔离纪律，但目录独立：运行态在 run/，只读样本在
-snapshot/（由真实行情构建，构建脚本一次性写入后只读使用）。
-"""
+"""Runtime paths with legacy isolation and explicitly configured portable write roots."""
 from __future__ import annotations
 
 import hashlib
@@ -11,19 +7,20 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from .settings import SETTINGS
 
 ROOT = Path(__file__).resolve().parents[1]          # full_edition/
-SNAPSHOT = Path(os.environ.get('RULES_LAB_SNAPSHOT_DIR') or ROOT / 'snapshot')
+SNAPSHOT = SETTINGS.data_dir
 RUN = ROOT / 'run'
-STATE = Path(os.environ.get('RULES_LAB_STATE_DIR') or RUN/'state').resolve()
-if STATE != ROOT and ROOT not in STATE.parents:
+STATE = SETTINGS.state_dir
+if not SETTINGS.external and STATE != ROOT and ROOT not in STATE.parents:
     raise ValueError('STATE_OUTSIDE_FULL_EDITION')
-CACHE = RUN / 'cache'
-BUILD = RUN / 'build'
-REPORTS = ROOT / 'reports'
+CACHE = SETTINGS.cache_dir
+BUILD = STATE/'build' if SETTINGS.external else RUN/'build'
+REPORTS = STATE/'reports' if SETTINGS.external else ROOT / 'reports'
 RULES = ROOT / 'rules'
 TESTS = ROOT / 'tests'
-TMP = ROOT / '_tmp'
+TMP = CACHE/'tmp' if SETTINGS.external else ROOT / '_tmp'
 TOOLS = ROOT / 'tools'
 SCRATCH = TMP / 'accept_scratch'
 
@@ -34,11 +31,13 @@ SUBDIRS = (
     STATE / 'locks', STATE / 'runs', STATE / 'research',
 )
 
-PORT = 17891          # 完整版候选端口（与正式版错开）
+PORT = SETTINGS.port
 
 
 def ensure_dirs() -> None:
     for d in SUBDIRS:
+        if SETTINGS.external and d in (SNAPSHOT, RUN, RULES, TOOLS):
+            continue
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -69,9 +68,30 @@ def read_json(path):
     return json.loads(Path(path).read_bytes())
 
 
+def path_ref(path):
+    p=Path(path).resolve()
+    if SETTINGS.external and (p==STATE or STATE in p.parents):
+        return '@state/'+p.relative_to(STATE).as_posix()
+    return str(p.relative_to(ROOT))
+
+
+def resolve_ref(ref):
+    base=STATE if ref.startswith('@state/') else ROOT
+    path=(base/(ref[7:] if ref.startswith('@state/') else ref)).resolve()
+    if path!=base and base not in path.parents:
+        raise ValueError('RULE_REFERENCE_OUTSIDE_ROOT')
+    return path
+
+
 def assert_write_allowed(path) -> Path:
-    """写路径守卫：必须是 D 盘且位于 full_edition 内，否则 fail-closed。"""
+    """Resolve symlinks and restrict writes to the configured runtime roots."""
     p = Path(path).resolve()
+    if SETTINGS.external:
+        if any(p == r or r in p.parents for r in (STATE, CACHE, SETTINGS.config_dir)):
+            if p == SNAPSHOT or SNAPSHOT in p.parents:
+                raise RuntimeError('WRITE_TO_READ_ONLY_DATA:'+str(p))
+            return p
+        raise RuntimeError('WRITE_OUTSIDE_CONFIGURED_DIRS:'+str(p))
     if p.drive.upper() != ROOT.drive.upper() or p.drive.upper() != 'D:':
         raise RuntimeError('WRITE_OUTSIDE_D_DRIVE:' + str(p))
     try:
@@ -84,20 +104,23 @@ def assert_write_allowed(path) -> Path:
 def atomic_write_bytes(path, data: bytes) -> Path:
     p = assert_write_allowed(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + '.tmp')
-    with open(tmp, 'wb') as fh:
+    with tempfile.NamedTemporaryFile(dir=p.parent,prefix=p.name+'.',suffix='.tmp',delete=False) as fh:
+        tmp=Path(fh.name)
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-    last = None
-    for _ in range(6):
-        try:
-            os.replace(tmp, p)
-            return p
-        except OSError as exc:    # Windows：杀软/索引可能短暂占用目标文件
-            last = exc
-            time.sleep(0.4)
-    raise last
+    try:
+        last = None
+        for _ in range(6):
+            try:
+                os.replace(tmp, p)
+                return p
+            except OSError as exc:    # Windows：杀软/索引可能短暂占用目标文件
+                last = exc
+                time.sleep(0.4)
+        raise last
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def atomic_write_json(path, value) -> Path:

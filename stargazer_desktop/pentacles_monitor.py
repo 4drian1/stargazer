@@ -222,9 +222,10 @@ def _touch_send_queue():
 
 
 def atomic_json(file, data):
+    from persistent_records_v1 import reserve_space
+
     raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
-    if len(raw) > 2 * 1024 * 1024:
-        raise ValueError('提醒状态超过 2MiB，停止写入')
+    reserve_space(file, len(raw) + 65536)
     file.parent.mkdir(parents=True, exist_ok=True)
     temp = file.with_suffix('.tmp')
     temp.write_bytes(raw)

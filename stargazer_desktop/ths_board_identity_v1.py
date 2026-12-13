@@ -30,6 +30,9 @@ ZONE = timezone(timedelta(hours=8))
 # ths_board_frozen_members_v1.json（从 stockdb_boards_snapshot 提取并记录来源SHA，
 # 不覆盖冻结研究目录）；可用 frozen_lookup 注入覆盖。
 _IDENTITIES = [
+    dict(key='ths:881153', name='房地产', source='ths', type='industry',
+         index_code='881153', web_id='881153', legacy_codes=[],
+         source_url='https://q.10jqka.com.cn/thshy/detail/code/881153/'),
     dict(key='ths:881274', name='影视院线', source='ths', type='industry',
          index_code='881274', web_id='881274', legacy_codes=[],
          frozen_ref=None, frozen_note='旧目录兼容身份待补；无冻结归档成员'),
@@ -167,9 +170,16 @@ def constituent_record(item, store_dir, frozen_lookup=None):
     if not isinstance(item, dict):
         item = resolve(item, store_dir) or {}
     key = item.get('key')
-    pointer = _read_json(Path(store_dir) / 'constituents' / (_file_key(key) + '_current.json'), None)
+    from market_data_config_v1 import configured, market_root
+    original = Path(store_dir) / 'constituents'
+    folder = original
+    if configured():
+        canonical = market_root() / 'ths' / 'constituents'
+        if (canonical / (_file_key(key) + '_current.json')).is_file():
+            folder = canonical
+    pointer = _read_json(folder / (_file_key(key) + '_current.json'), None)
     if pointer and pointer.get('key') == key:
-        doc = _read_json(Path(store_dir) / 'constituents' / pointer.get('file', ''), None)
+        doc = _read_json(folder / pointer.get('file', ''), None)
         if _verify_version(doc, pointer):
             provenance = dict(kind='FETCHED', day=doc['day'], fetched_at=doc.get('fetched_at'),
                               source=doc.get('source'), members_sha256=doc['members_sha256'],
@@ -304,6 +314,22 @@ def resolve_for_pool(token, store_dir, frozen_lookup=None):
     """监控消费者（强势池构建等）入口：解析身份 + 成分及出处。
     返回 dict(identity, members, provenance, status)；无法解析返回 None。"""
     item = resolve(token, store_dir)
+    if not item and isinstance(token,str):
+        from market_data_config_v1 import configured, market_root
+        if configured():
+            from ths_board_kline_v1 import cached_board_items
+            aliases={'pcb':'PCB概念','cpo':'共封装光学(CPO)','存储':'存储芯片','煤炭':'煤炭概念'}
+            normalized=aliases.get(token.casefold(),token).casefold()
+            for entry in cached_board_items():
+                code=entry.get('index_code')
+                if not code or entry['name'].casefold()!=normalized:
+                    continue
+                key='ths:'+str(code)
+                pointer=market_root()/'ths'/'constituents'/(_file_key(key)+'_current.json')
+                if pointer.is_file():
+                    item=dict(key=key, name=entry['name'],index_code=str(code),source='ths',
+                              type=entry['kind'],web_id=entry.get('web_id',str(code)),legacy_codes=[])
+                break
     if not item:
         return None
     members, provenance = constituent_record(item, store_dir, frozen_lookup)

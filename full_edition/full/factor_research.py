@@ -40,7 +40,7 @@ def evaluate_factor(rule_ref, p_day, expr, *, d_day=None, buckets=BUCKETS):
         srow = sel['rows'][code]
         env = {c['field']: c.get('actual') for c in srow.get('conditions', [])}
         # 条件里只带本规则字段；补齐目录字段（覆盖/缺失口径来自同一因子层）
-        daily = snap.daily.get(code) or []
+        daily = snap.daily_asof(code, int(p_day))
         zone_cfg = rule['zone']
         fac = compute_selection_factors(daily, zone_cfg)
         for k, v in fac.items():

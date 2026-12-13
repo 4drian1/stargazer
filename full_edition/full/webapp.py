@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
+from rules_lab.settings import SETTINGS
 from threading import Lock
 
 FE = Path(__file__).resolve().parents[1]
@@ -18,7 +21,7 @@ sys.path.insert(0, str(FE))
 
 from rules_lab import rules  # noqa: E402
 from rules_lab.factors import factor_catalog  # noqa: E402
-from rules_lab.paths import SNAPSHOT, ensure_dirs  # noqa: E402
+from rules_lab.paths import SNAPSHOT, STATE, atomic_write_json, ensure_dirs, read_json  # noqa: E402
 from rules_lab.selection import run_selection  # noqa: E402
 from rules_lab.snapshot import open_snapshot  # noqa: E402
 from rules_lab.state_store import RunContext  # noqa: E402
@@ -27,6 +30,22 @@ from full.agent_lock import SnapshotLock  # noqa: E402
 BASE_RULE = 'lvp_golden'  # 不带版本号：按规则索引解析最新已发布版本（v1/v2…），包内外都有效
 _PLAN_LOCK = Lock()
 _DATA_LOCK = SnapshotLock()
+_RULE_EDIT_LOCK = Lock()
+_ACTIVE_RULE = STATE / 'rules' / 'active_selection.json'
+
+
+def _rule_title(rule):
+    aliases = STATE / 'rules' / 'display_names.json'
+    names = read_json(aliases) if aliases.is_file() else {}
+    if rule['rule_id']=='strong_sector_live':
+        return names.get(rule['rule_id']) or '绿盘低吸+黄金分割'
+    return names.get(rule['rule_id']) or rule['title']
+
+
+def _active_rule_ref():
+    if _ACTIVE_RULE.is_file():
+        return read_json(_ACTIVE_RULE)['ref']
+    return BASE_RULE + '@' + rules.get(BASE_RULE)['version']
 
 
 def check_agent_binding(body):
@@ -49,6 +68,13 @@ def _run_directory(root, ref=None):
     path = max(root.glob('*/run_manifest.json'),key=lambda p:p.stat().st_mtime,default=None)
     return path.parent if path else None
 
+
+def _backtest_directory(root, ref=None):
+    candidates = [_run_directory(root,ref)] if ref else [p.parent for p in sorted(
+        root.glob('*/run_manifest.json'),key=lambda p:p.stat().st_mtime,reverse=True)]
+    return next((p for p in candidates if p and any((p/'freeze'/(f.stem+'.json')).is_file()
+                for f in (p/'events').glob('*.json'))), None)
+
 # 「选周期 → 选指标 → 写条件」的界面规格：分类、中文名、句式与口径说明。
 # 字段 ID/阈值/版本仍按原口径读写；这里只影响展示与选择。
 FIELD_UI = {
@@ -60,17 +86,17 @@ FIELD_UI = {
     'pre_close': dict(label='昨收', period='日K', category='日K选股', unit='元'),
     'volume': dict(label='成交量', period='日K', category='日K选股', unit='股'),
     'amount': dict(label='成交额', period='日K', category='日K选股', unit='元'),
-    'pct_chg': dict(label='涨跌幅', period='日K', category='日K选股', unit='百分比'),
-    'float_mv': dict(label='流通市值', period='日K', category='日K选股', unit='元',
-                     note='当前快照字段，历史时点非 PIT 权威'),
+    'pct_chg': dict(label='涨跌幅', period='日K', category='日K选股', unit='%', display_power=-2),
+    'float_mv': dict(label='流通市值', period='日K', category='日K选股', unit='亿元',
+                     display_power=8, note='例如 60 表示 60 亿元；日线增量导入沿用最近快照市值'),
     'is_st': dict(label='是否 ST', period='日K', category='日K选股', unit='0/1'),
     'history_days': dict(label='历史交易日数', period='日K', category='日K选股', unit='天'),
-    'ret_5d': dict(label='近5日涨幅', period='日K', category='日K选股', unit='比率'),
-    'ret_20d': dict(label='近20日涨幅', period='日K', category='日K选股', unit='比率'),
-    'ret_60d': dict(label='近60日涨幅', period='日K', category='日K选股', unit='比率'),
-    'dist_20h': dict(label='距近20日最高价', period='日K', category='日K选股', unit='比率',
+    'ret_5d': dict(label='近5日涨幅', period='日K', category='日K选股', unit='%', display_power=-2),
+    'ret_20d': dict(label='近20日涨幅', period='日K', category='日K选股', unit='%', display_power=-2),
+    'ret_60d': dict(label='近60日涨幅', period='日K', category='日K选股', unit='%', display_power=-2),
+    'dist_20h': dict(label='距近20日最高价', period='日K', category='日K选股', unit='%', display_power=-2,
                      note='-8% 表示低于高点 8%'),
-    'dist_60h': dict(label='距近60日最高价', period='日K', category='日K选股', unit='比率',
+    'dist_60h': dict(label='距近60日最高价', period='日K', category='日K选股', unit='%', display_power=-2,
                      note='-8% 表示低于高点 8%'),
     'atr14': dict(label='近14日平均真实波幅', period='日K', category='日K选股', unit='元'),
     'ma20': dict(label='20日均线', period='日K', category='日K选股', unit='元'),
@@ -82,10 +108,10 @@ FIELD_UI = {
     'macd_dea': dict(label='MACD DEA', period='日K', category='日K选股', unit='元'),
     'macd_hist': dict(label='MACD 柱', period='日K', category='日K选股', unit='元'),
     'ma20_slope5': dict(label='20日均线5日斜率', period='日K', category='日K选股', unit='比率'),
-    'vol_ratio_5d': dict(label='5日量/20日量', period='日K', category='日K选股', unit='比率'),
-    'daily_turnover_proxy': dict(label='成交额÷流通市值（近似换手）', period='日K',
-                                 category='日K选股', unit='比率',
-                                 note='现有字段的真实口径；真正累计换手率待当时流通股本'),
+    'vol_ratio_5d': dict(label='量比（近5日均量÷近20日均量）', period='日K', category='日K选股', unit='倍'),
+    'daily_turnover_proxy': dict(label='日换手率（近似）', period='日K',
+                                 category='日K选股', unit='%', display_power=-2,
+                                 note='当日成交额 ÷ 快照流通市值'),
     # 分钟监控
     'quote_fresh': dict(label='行情新鲜', period='5分钟K', category='分钟监控', unit='0/1'),
     'bar_close': dict(label='当根收盘价', period='5分钟K', category='分钟监控', unit='元'),
@@ -93,15 +119,14 @@ FIELD_UI = {
     'bar_high': dict(label='当根最高价', period='5分钟K', category='分钟监控', unit='元'),
     'bar_volume': dict(label='当根成交量', period='5分钟K', category='分钟监控', unit='股'),
     'decline_from_prev_close': dict(label='距昨收跌幅', period='5分钟K', category='分钟监控',
-                                    unit='比率', note='1 - 收盘/昨收'),
+                                    unit='%', display_power=-2, note='1 - 收盘/昨收'),
     'bar_count': dict(label='当日已走完K线数', period='5分钟K', category='分钟监控', unit='根'),
-    'minute_volume_ratio': dict(label='量比（口径A）', period='5分钟K', category='量比与累计',
-                                unit='比率', note='这一根量 ÷ 今日已走完K线均量'),
-    'same_time_vol_ratio': dict(label='量比（口径B）', period='5分钟K', category='量比与累计',
-                                unit='比率', note='今日同刻累计量 ÷ 历史同刻均量；'
-                                                 '需多日分钟线，当前快照待核验'),
+    'minute_volume_ratio': dict(label='量比（当根÷当日均量）', period='5分钟K', category='量比与累计',
+                                unit='倍', note='这一根量 ÷ 今日已走完K线均量'),
+    'same_time_vol_ratio': dict(label='量比（历史同刻累计）', period='5分钟K', category='量比与累计',
+                                unit='倍', note='今日同刻累计量 ÷ 历史同刻均量；历史分钟线不足时待核验'),
     'cum_turnover_proxy': dict(label='当日累计换手（近似）', period='5分钟K', category='量比与累计',
-                               unit='比率', note='当日累计成交额 ÷ 流通市值'),
+                               unit='%', display_power=-2, note='当日累计成交额 ÷ 快照流通市值'),
     # 分钟技术指标（5/15/30；15/30 由本地 5 分钟线聚合，只用完整聚合K线）
     'm5_rsi6': dict(label='RSI(6)', period='5分钟K', category='分钟监控', unit='RSI点'),
     'm5_ma5': dict(label='MA(5)', period='5分钟K', category='分钟监控', unit='元'),
@@ -216,7 +241,8 @@ def _bootstrap_rules():
 
 
 def _data_file(name, default):
-    p = FE / 'data' / name
+    from rules_lab.settings import SETTINGS
+    p = SETTINGS.config_dir / name
     p.parent.mkdir(parents=True, exist_ok=True)
     if not p.is_file():
         p.write_text(json.dumps(default, ensure_ascii=False), encoding='utf-8')
@@ -239,9 +265,11 @@ def _default_tdx_path():
 
 
 def source_config():
-    return _data_file('source_config.json', dict(
+    from full.market_data import config
+    path, value = _data_file('source_config.json', dict(
         source='tdx', tdx_path=_default_tdx_path(),
         stockdb_base='http://127.0.0.1:7899'))
+    return path, dict(value, **config())
 
 
 def snapshot_manifest():
@@ -264,7 +292,7 @@ def recent_trading_days(n=5, end=None):
     return elig[-n:]
 
 
-def create_app(sync_daily=None):
+def create_app(sync_daily=None, *, consume_published_draft=False):
     from flask import Flask, jsonify, request, Response
     app = Flask('full_edition_web', static_folder=str(FE / 'full' / 'static'),
                 static_url_path='/static')
@@ -274,6 +302,9 @@ def create_app(sync_daily=None):
     @app.after_request
     def no_cache(resp):
         resp.headers['Cache-Control'] = 'no-store'
+        if resp.mimetype=='text/html':
+            resp.direct_passthrough=False
+            resp.set_data(resp.get_data(as_text=True).replace('</head>', '<link rel="stylesheet" href="/static/refinements.css"></head>',1))
         return resp
 
     @app.route('/')
@@ -297,19 +328,17 @@ def create_app(sync_daily=None):
     @app.route('/api/rule')
     def api_rule():
         ref = request.args.get('ref') or BASE_RULE
-        from rules_lab.paths import STATE, read_json
-        idx_f = STATE / 'rules' / 'index.json'
-        idx = read_json(idx_f) if idx_f.is_file() else {}
+        idx = rules._read_index()
         rid = ref.split('@')[0]
         draft_rel = (idx.get('drafts') or {}).get(rid)
         if draft_rel and '@' not in ref:
             rule = read_json(FE / draft_rel)
-            return jsonify(dict(rule=rule, draft=True))
+            return jsonify(dict(rule=rule, display_title=_rule_title(rule), draft=True))
         try:
             rule = rules.get(ref)
         except Exception as exc:
             return jsonify(dict(error=str(exc)[:120])), 404
-        return jsonify(dict(rule=rule))
+        return jsonify(dict(rule=rule, display_title=_rule_title(rule)))
 
     @app.route('/api/tarot_status')
     def api_tarot_status():
@@ -323,23 +352,64 @@ def create_app(sync_daily=None):
 
     @app.route('/api/rules')
     def api_rules():
-        from rules_lab.paths import STATE, read_json
-        index_f = STATE / 'rules' / 'index.json'
-        idx = read_json(index_f) if index_f.is_file() else {}
+        idx = rules._read_index()
         published = []
-        for p in sorted((STATE / 'rules' / 'published').glob('*.json')):
-            try:
-                r = read_json(p)
-                published.append(dict(ref=p.name.replace('.json', ''), title=r.get('title') or ''))
-            except Exception:
-                published.append(dict(ref=p.name.replace('.json', ''), title=''))
-        drafts = sorted((idx.get('drafts') or {}).keys())
-        return jsonify(dict(index=idx, published=published, drafts=drafts))
+        for row in rules.list_rules()['published']:
+            rid = row['ref'].split('@')[0]
+            published.append(dict(ref=row['ref'], title=_rule_title(dict(rule_id=rid, version=row['ref'].split('@')[-1], title=row['title']))))
+        drafts = {}
+        # Bootstrap leaves an import draft behind for each built-in rule.
+        for rid, path in sorted(idx.get('drafts', {}).items()):
+            rule = read_json(FE / path)
+            if rid in idx.get('latest', {}) and any(
+                rules.prepare(read_json(p), version=rule['version']) == rule
+                for p in (FE / 'rules').glob(rid + '*.json')
+            ):
+                continue
+            drafts[rid] = _rule_title(rule)
+        current=[r for r in published if r['ref'].split('@')[-1]==idx['latest'].get(r['ref'].split('@')[0])]
+        current=[dict(r,title=r['title'].split(' · v')[0]) if r['ref'].startswith('strong_sector_live@') else r for r in current]
+        history=published
+        return jsonify(dict(index=idx,published=published,current=current,history=history,drafts=list(drafts),draft_titles=drafts))
+
+    @app.route('/api/rule/active', methods=['GET', 'POST'])
+    def api_active_rule():
+        if request.method == 'GET':
+            return jsonify(ref=_active_rule_ref())
+        ref = (request.get_json(silent=True) or {}).get('ref', '')
+        if not isinstance(ref, str) or not re.fullmatch(r'\w+@v\d+', ref):
+            return jsonify(ok=False, error='请选择已发布的规则版本'), 400
+        try:
+            rules.get(ref)
+            atomic_write_json(_ACTIVE_RULE, dict(ref=ref))
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, ref=ref)
 
     @app.route('/api/rule/draft', methods=['POST'])
     def api_draft():
         body = request.get_json(force=True)
         rule = _strip_attach(body['rule'])
+        name = str(body.get('name') or '').strip()
+        rule['status'] = 'DRAFT'
+        if name:
+            if len(name) > 80:
+                return jsonify(ok=False, error='规则名最多 80 个字符'), 400
+            source_ref = body.get('source_ref') or ''
+            source_id = source_ref.split('@')[0]
+            keep_id = False
+            if source_id and source_id not in (BASE_RULE, 'strong_pullback'):
+                idx = rules._read_index()
+                draft_path = idx.get('drafts', {}).get(source_id)
+                if source_ref == source_id and draft_path:
+                    keep_id = _rule_title(read_json(FE / draft_path)) == name
+                elif source_id in idx.get('latest', {}):
+                    keep_id = _rule_title(rules.get(source_id)) == name
+            new_id = 'rule_' + hashlib.sha256(name.encode()).hexdigest()[:16]
+            if re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]{1,40}', name) and name not in (BASE_RULE, 'strong_pullback'):
+                new_id = name
+            rule['rule_id'] = source_id if keep_id else new_id
+            rule['title'] = name
         # 服务端校验：契约 + 因子已登记 + 阈值类型
         from rules_lab import contract
         try:
@@ -351,12 +421,28 @@ def create_app(sync_daily=None):
                         raise ValueError('UNKNOWN_FIELD:' + str(child.get('field')))
         except Exception as exc:
             return jsonify(dict(ok=False, error='%s:%s' % (type(exc).__name__, str(exc))[:160])), 400
-        draft_path = FE / 'run' / 'build' / ('%s_draft.json' % rule['rule_id'])
-        draft_path.parent.mkdir(parents=True, exist_ok=True)
-        draft_path.write_text(json.dumps(rule, ensure_ascii=False), encoding='utf-8')
-        rules.import_rule(str(draft_path))
+        with _RULE_EDIT_LOCK:
+            path = rules._write_draft(rules.prepare(rule))
+            idx = rules._read_index()
+            idx.setdefault('drafts', {})[rule['rule_id']] = str(path.relative_to(FE))
+            rules._write_index(idx)
         return jsonify(dict(ok=True, rule_id=rule['rule_id'],
+                            title=_rule_title(rule),
                             note='草稿已保存（重启后仍在）；点发布生成新版本'))
+
+    @app.post('/api/rule/draft/delete')
+    def api_delete_draft():
+        rid = (request.get_json(silent=True) or {}).get('rule_id', '')
+        if not isinstance(rid, str) or not re.fullmatch(r'\w+', rid):
+            return jsonify(ok=False, error='请选择要删除的草稿'), 400
+        with _RULE_EDIT_LOCK:
+            idx = rules._read_index()
+            ref = idx.get('drafts', {}).pop(rid, None)
+            if not ref:
+                return jsonify(ok=False, error='草稿不存在'), 404
+            rules._write_index(idx)
+            (FE / ref).unlink(missing_ok=True)
+        return jsonify(ok=True)
 
     @app.route('/api/rule/preview', methods=['POST'])
     def api_preview():
@@ -364,7 +450,7 @@ def create_app(sync_daily=None):
         rule = body['rule']
         p_day = int(body.get('p_day') or default_p_day())
         d_day = int(body.get('d_day') or default_monitor_day())
-        base_ref = body.get('base') or BASE_RULE
+        base_ref = body.get('base') or (_active_rule_ref() if rule.get('events', {}).get('structure_version') else BASE_RULE)
         base_rule = rules.get(base_ref)
         rule = _strip_attach(dict(rule, rule_id=base_rule['rule_id'] + '_draft',
                                   version='v1', status='DRAFT'))
@@ -398,13 +484,11 @@ def create_app(sync_daily=None):
     def api_publish():
         body = request.get_json(force=True)
         rule_id = body['rule_id']
-        idx = rules._read_index()
-        if rule_id not in idx.get('drafts', {}):
-            return jsonify(dict(ok=False, error='NO_DRAFT:' + rule_id)), 400
-        n = 1
-        while (FE / 'run' / 'state' / 'rules' / 'published' / ('%s@v%d.json' % (rule_id, n))).is_file():
-            n += 1
-        p = rules.publish(rule_id, version='v%d' % n, registered=None)
+        with _RULE_EDIT_LOCK:
+            try:
+                p = rules.publish(rule_id, consume_draft=consume_published_draft)
+            except rules.RuleError as exc:
+                return jsonify(ok=False, error=str(exc)), 400
         return jsonify(dict(ok=True, ref=p['ref'], sha256=p['sha256'][:16],
                             note='已冻结计划仍绑定原版本；新计划用新版本'))
 
@@ -451,25 +535,52 @@ def create_app(sync_daily=None):
         p, doc = source_config()
         if request.method == 'POST':
             body = request.get_json(force=True) or {}
-            if body.get('source') in ('tdx', 'stockdb'):
+            if body.get('source') in ('tdx', 'snapshot', 'stockdb', 'ths', 'eastmoney'):
                 doc['source'] = body['source']
-            if body.get('tdx_path'):
-                root = Path(str(body['tdx_path']).strip()).expanduser()
-                if not any((root/venue/'lday').is_dir() for venue in ('sh','sz','bj')):
-                    return jsonify(dict(ok=False,error='请选择含 sh/lday 或 sz/lday 的通达信 vipdoc 目录')), 400
-            for k in ('tdx_path', 'stockdb_base'):
+            elif body.get('source'):
+                return jsonify(ok=False,error='未知数据源'),400
+            for field in ('tdx_path','tdx_history_path'):
+                if body.get(field):
+                    root=Path(str(body[field]).strip()).expanduser()
+                    if not any((root/venue/'lday').is_dir() for venue in ('sh','sz','bj')):
+                        return jsonify(dict(ok=False,error='请选择含 sh/lday 或 sz/lday 的通达信 vipdoc 目录')),400
+            for k in ('tdx_path', 'stockdb_base', 'snapshot_path','tdx_history_path'):
                 if body.get(k):
                     doc[k] = str(body[k]).strip()
-            p.write_text(json.dumps(doc, ensure_ascii=False), encoding='utf-8')
-        return jsonify(dict(doc,active_source='tdx',stockdb_research_only=True))
+            if 'tdx_history_path' in body and not str(body['tdx_history_path'] or '').strip():
+                doc.pop('tdx_history_path',None)
+            if doc.get('source')=='snapshot':
+                try:
+                    from full.providers.snapshot import SnapshotProvider
+                    SnapshotProvider(doc)
+                except (ValueError,OSError,KeyError) as exc:
+                    return jsonify(ok=False,error=str(exc)),400
+            if not _DATA_LOCK.acquire(blocking=False):
+                return jsonify(ok=False,error='行情任务正在使用数据源，请完成后再切换'),409
+            try:
+                atomic_write_json(p,doc)
+            finally:
+                _DATA_LOCK.release()
+        return jsonify(dict(doc,active_source=doc.get('source','tdx')))
 
     @app.route('/api/source/diagnostics')
     def api_source_diagnostics():
         import time
         from full.vipdoc_reader import vipdoc_root
         doc = source_config()[1]
-        out = dict(config=doc, tdx=dict(path=str(vipdoc_root())), stockdb=dict())
-        vip = vipdoc_root()
+        source=doc.get('source','tdx')
+        out=dict(config=doc,tdx=dict(path=doc.get('tdx_path'),daily_files=0,active=source=='tdx'),stockdb=dict())
+        if source not in ('tdx','stockdb'):
+            try:
+                from full.market_data import get_provider
+                out['provider']=get_provider(doc).manifest()
+            except (ValueError,OSError,KeyError) as exc:
+                return jsonify(dict(out,ok=False,error=str(exc))),409
+            out['ok']=True
+            out['verdict']=('当前使用只读行情快照，数据覆盖以快照清单为准' if source=='snapshot'
+                            else '当前为日线研究数据源；全市场选股与回放能力需单独验收')
+            return jsonify(out)
+        vip=vipdoc_root() if source=='tdx' else Path(doc.get('tdx_path') or '__unconfigured__')
         n = 0
         for ex in ('sh', 'sz', 'bj'):
             d = vip / ex / 'lday'
@@ -493,14 +604,15 @@ def create_app(sync_daily=None):
             out['stockdb'].update(ok=False, reason='%s:%s' % (type(exc).__name__, str(exc)[:80]),
                                   note='连接失败或服务未启动')
         out['stockdb']['index'] = dict(status='未验证', note='指数表未做读取验证')
-        out['verdict'] = ('当前数据源为通达信：可选股、可回放'
+        out['ok']=True
+        out['verdict'] = ('当前数据源为通达信：可选股、可回放，具体范围以数据覆盖为准'
                           if doc.get('source') == 'tdx'
                           else 'StockDB：较新日期可能缺失，仅建议离线研究；选股回放仍绑定最近通达信快照')
         return jsonify(out)
 
     def _task_log(name, detail):
         import time as _t
-        td = FE / 'data' / 'tasks'
+        td = SETTINGS.config_dir / 'tasks'
         td.mkdir(parents=True, exist_ok=True)
         tid = 'task_%s_%d' % (_t.strftime('%Y%m%d_%H%M%S'),_t.time_ns())
         rec = dict(task_id=tid, name=name, started_at=_t.strftime('%H:%M:%S'),
@@ -510,7 +622,7 @@ def create_app(sync_daily=None):
 
     @app.route('/api/data/tasks')
     def api_data_tasks():
-        td = FE / 'data' / 'tasks'
+        td = SETTINGS.config_dir / 'tasks'
         out = []
         if td.is_dir():
             for f in sorted(td.glob('*.json'), reverse=True)[:10]:
@@ -563,7 +675,7 @@ def create_app(sync_daily=None):
             data_through = max(rows[-1][di] for rows in d['codes'].values() if rows)
         except Exception:
             pass
-        return jsonify(dict(app='full_edition_round8', port=17891, latest_run=run_id,
+        return jsonify(dict(app='full_edition_round8', port=SETTINGS.port, latest_run=run_id,
                             inbox_messages=n, snapshot_fingerprint=man['snapshot_fingerprint'][:16],
                             p_day=man.get('p_day'), monitor_day=man.get('monitor_day'),
                             minute_days=man.get('minute_days'),
@@ -670,9 +782,10 @@ def create_app(sync_daily=None):
             return jsonify(dict(ok=False,error='行情快照正在更新或使用')),409
         try:
             check_agent_binding(body)
-            run_dir = _run_directory(run_root(),body.get('run_id'))
+            run_dir = _backtest_directory(run_root(),body.get('run_id'))
             if not run_dir:
-                return jsonify(dict(ok=False,error='NO_RUN')),404
+                return jsonify(dict(ok=False,error='NO_RUN',needs_replay=True,
+                    note='尚无历史回放记录。盘后选股不等于回测，请先在历史回放选择规则和观察日运行，再回测该记录。')),409
             stamp = (body.get('_agent_binding') or {}).get('run_sha')
             if stamp and stamp != sha256_file(run_dir/'run_manifest.json'):
                 return jsonify(dict(ok=False,error='STALE_RUN')),409
@@ -703,6 +816,39 @@ def create_app(sync_daily=None):
         except Exception as exc:
             return jsonify(dict(ok=False, error='%s:%s' % (type(exc).__name__, str(exc))[:160]))
         return jsonify(rep)
+
+    @app.get('/api/research/calendar')
+    def research_calendar():
+        snap=open_snapshot(daily_only=True)
+        covered=sorted({int(row['date']) for rows in snap.daily.values() for row in rows})
+        if not covered:
+            return jsonify(ok=False,error='当前行情快照没有可用研究交易日，请先导入完整日线数据'),409
+        return jsonify(ok=True,days=covered)
+
+    @app.get('/api/research/history')
+    def research_history():
+        from rules_lab.paths import REPORTS, canonical_sha, path_ref
+        files=list(REPORTS.glob('factor_*.json'))+list(REPORTS.glob('mining_*.json'))
+        files+=list((STATE/'background_tasks').glob('*.json'))
+        results={}
+        for file in files:
+            data=read_json(file)
+            if file.parent.name=='background_tasks':
+                if data.get('path') not in ('/api/research/evaluate','/api/research/library','/api/research/mine') or data.get('status')!='SUCCEEDED':
+                    continue
+                data=data.get('result') or {}
+            if data.get('ok') is False:
+                continue
+            ident=canonical_sha(dict(path=path_ref(file),data=data))
+            results[ident]=(file,data)
+        if request.args.get('id'):
+            result=results.get(request.args['id'])
+            return (jsonify(ok=True,result=result[1]) if result else (jsonify(ok=False,error='研究结果不存在'),404))
+        from datetime import datetime
+        return jsonify(ok=True,items=[dict(id=ident,title=data.get('expr') or ('因子挖掘' if data.get('folds') is not None else '因子研究'),
+                    updated_at=datetime.fromtimestamp(file.stat().st_mtime).isoformat(timespec='seconds'),
+                    summary='规则 '+str(data.get('rule_ref') or data.get('rule') or '历史冻结版本'))
+                    for ident,(file,data) in sorted(results.items(),key=lambda item:item[1][0].stat().st_mtime,reverse=True)[:50]])
 
     @app.route('/api/data/fill_gaps', methods=['POST'])
     def api_fill_gaps():
@@ -818,6 +964,7 @@ def create_app(sync_daily=None):
             p_day, day = _day_pair(now,calendar_days())
             body = request.get_json(silent=True) or {}
             check_agent_binding(body)
+            rule = rules.get(body.get('rule') or _active_rule_ref())
             binding = body.get('_agent_binding') or {}
             if binding and (p_day,day) != (binding.get('p_day'),binding.get('observation_day')):
                 return jsonify(dict(ok=False,error='STALE_OBSERVATION_DAY')),409
@@ -829,7 +976,6 @@ def create_app(sync_daily=None):
             snap = open_snapshot(p_day,daily_only=True)
             if not any(snap.daily_row(c,p_day) for c in snap.codes()):
                 return jsonify(dict(ok=False,error=f'规则快照缺 {p_day} 日线，请先导入')), 409
-            rule = rules.get(body.get('rule') or BASE_RULE)
             run_id = make_run_id(mode='postclose_selection',day=day,rule=rule['sha256'],snapshot=snap.fingerprint)
             run = RunContext(run_id,root_base=STATE/'plans')
             universe = [c for c in snap.codes() if snap.daily_row(c,p_day)]
@@ -843,7 +989,8 @@ def create_app(sync_daily=None):
             plan.update(generated_at=now.isoformat(),built_at=now.strftime('%Y%m%d%H%M%S'),source='LOCAL_RULE_SELECTION')
             run.write('freeze',f'{day}.json',value=plan)
             run.finish({'mode':'postclose_selection'})
-            return jsonify(dict(ok=True,run_id=run_id,day=day,p_day=p_day,count=plan['candidate_count']))
+            return jsonify(dict(ok=True, run_id=run_id, day=day, p_day=p_day,
+                                rule_ref=plan['rule_ref'], count=plan['candidate_count']))
         except (ValueError, KeyError, OSError, RuntimeError, SystemExit) as exc:
             return jsonify(dict(ok=False,error=str(exc)[:240])), 409
         finally:
@@ -881,6 +1028,17 @@ def create_app(sync_daily=None):
                                (str(d.get('observation_day')),str(d.get('day'))) else 'STALE')
             except (OSError,ValueError,KeyError):
                 plan_status = 'UNVERIFIED'
+        run_path = rs[-1].parents[1]
+        p_day = d.get('observation_day')
+        selection_path = run_path / 'out' / f'selection_{p_day}.json'
+        selection = read_json(selection_path) if selection_path.is_file() else {}
+        if selection.get('rule_ref') != d.get('rule_ref') or selection.get('rule_sha256') != d.get('rule_sha256'):
+            selection = {}
+        rule_title = d.get('rule_ref')
+        try:
+            rule_title = _rule_title(rules.get(rule_title))
+        except (TypeError, ValueError):
+            pass
         names = {}
         try:
             names = stock_names()
@@ -893,11 +1051,14 @@ def create_app(sync_daily=None):
                               zone_lower=c.get('zone_lower'), zone_upper=c.get('zone_upper'),
                               golden_ratio=c.get('golden_ratio'), golden_node=c.get('golden_node'),
                               wave_low_day=c.get('wave_low_day'), wave_high_day=c.get('wave_high_day'),
-                              atr14=c.get('atr14')))
-        return jsonify(dict(ok=True, run_id=rs[-1].parents[1].name,
-                            rule_ref=d.get('rule_ref'), day=d.get('day'),
-                            p_day=d.get('observation_day'), generated_at=d.get('generated_at'), source=source,
+                              atr14=c.get('atr14'),
+                              conditions=selection.get('rows', {}).get(c.get('code'), {}).get('conditions', [])))
+        return jsonify(dict(ok=True, run_id=run_path.name,
+                            rule_ref=d.get('rule_ref'), rule_title=rule_title, day=d.get('day'),
+                            p_day=p_day, generated_at=d.get('generated_at'), source=source,
                             status=plan_status,expected_observation_day=expected,
+                            evaluated=selection.get('universe_count'), selected=selection.get('accepted_count'),
+                            decision_counts=selection.get('decision_counts'),
                             count=d.get('candidate_count'), dropped=d.get('dropped', []),
                             candidates=cands))
 
@@ -962,8 +1123,10 @@ def create_app(sync_daily=None):
         rule = body.get('rule') or BASE_RULE
         days = [int(d) for d in (body.get('days') or recent_trading_days(3))]
         import hashlib as _h
-        key = _h.sha256((rule + '|' + ','.join(map(str, sorted(days)))).encode()).hexdigest()[:16]
-        cd = FE / 'data' / 'research_cache'
+        key = _h.sha256(('rank_ic_1d_v2|' + rules.get(rule)['sha256'] + '|' +
+                         str(snapshot_manifest().get('snapshot_fingerprint')) + '|' +
+                         ','.join(map(str, sorted(days)))).encode()).hexdigest()[:16]
+        cd = SETTINGS.config_dir / 'research_cache'
         cd.mkdir(parents=True, exist_ok=True)
         cf = cd / ('lib_' + key + '.json')
         if cf.is_file():
@@ -976,7 +1139,7 @@ def create_app(sync_daily=None):
                     rep = evaluate_days(rule, expr, days)
                     sm = rep.get('summary') or {}
                     rows.append(dict(family=fam, name=name, label=label, expr=expr,
-                                     ic=sm.get('ic'), n=sm.get('n'),
+                                     ic=sm.get('ic_mean'), n=sum(d.get('n_labeled') or 0 for d in rep.get('days',[])),
                                      ok=not rep.get('error'), error=rep.get('error')))
                 except Exception as exc:
                     rows.append(dict(family=fam, name=name, label=label, expr=expr,
@@ -1037,7 +1200,7 @@ def create_app(sync_daily=None):
     @app.route('/api/watch', methods=['GET', 'POST', 'DELETE'])
     def api_watch():
         import json as _j
-        p = FE / 'data' / 'watch.json'
+        p = SETTINGS.config_dir / 'watch.json'
         if request.method == 'POST':
             body = request.get_json(force=True) or {}
             code = str(body.get('code') or '').strip()
@@ -1082,7 +1245,7 @@ def create_app(sync_daily=None):
     # ---------- 推送日志（助手页查看通知） ----------
     @app.route('/api/push/log')
     def api_push_log():
-        p = FE / 'data' / 'push_log.jsonl'
+        p = SETTINGS.config_dir / 'push_log.jsonl'
         rows = []
         if p.is_file():
             for line in p.read_text(encoding='utf-8').splitlines()[-50:]:
@@ -1158,6 +1321,16 @@ def create_app(sync_daily=None):
             pass
         return jsonify(dict(ok=True, **answer(str(body.get('q') or ''), st)))
 
+    for endpoint in ('api_research','api_research_library','research_calendar'):
+        original=app.view_functions[endpoint]
+        def locked_research(original=original):
+            if not _DATA_LOCK.acquire(blocking=False):
+                return jsonify(ok=False,error='行情快照正在更新或使用，请完成后重试研究'),409
+            try:
+                return original()
+            finally:
+                _DATA_LOCK.release()
+        app.view_functions[endpoint]=locked_research
     return app
 
 
@@ -1172,7 +1345,7 @@ def main(argv=None):
             return 'localhost'   # 中文主机名等解析失败时不影响起服务
     socket.getfqdn = _safe_fqdn
     ap = argparse.ArgumentParser()
-    ap.add_argument('--port', type=int, default=17891)
+    ap.add_argument('--port', type=int, default=SETTINGS.port)
     a = ap.parse_args(argv)
     app = create_app()
     from werkzeug.serving import make_server

@@ -1,5 +1,7 @@
 """Build the single-file Windows trial with a separate, local runtime."""
 import gzip
+import argparse
+import hashlib
 from importlib import metadata
 import json
 from pathlib import Path
@@ -45,23 +47,28 @@ def dependency_files(sites, seeds):
 
 def build_payload(target):
     written = set()
+    inventory = {}
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
         def add(source, name):
             name = Path(name).as_posix()
             if name not in written:
                 bundle.write(source, name)
                 written.add(name)
+                with Path(source).open('rb') as stream:
+                    inventory[name] = dict(bytes=Path(source).stat().st_size,
+                                           sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
 
         def tree(source, prefix):
             for item in source.rglob('*'):
                 relative = item.relative_to(source)
-                if item.is_file() and '__pycache__' not in relative.parts and item.suffix != '.pyc':
+                if (item.is_file() and '__pycache__' not in relative.parts and item.suffix != '.pyc'
+                        and not (source == installed / 'Lib' and relative.parts[0] == 'site-packages')):
                     add(item, prefix / relative)
 
         installed = Path(sys.base_prefix)
         site = Path(sys.prefix) / 'Lib' / 'site-packages'
         python = Path('_python')
-        for name in ('python.exe', 'python3.dll', 'python313.dll', 'vcruntime140.dll',
+        for name in ('python.exe', 'python3.dll', f'python{sys.version_info.major}{sys.version_info.minor}.dll', 'vcruntime140.dll',
                      'vcruntime140_1.dll', 'LICENSE.txt'):
             add(installed / name, python / name)
         tree(installed / 'DLLs', python / 'DLLs')
@@ -82,7 +89,7 @@ def build_payload(target):
             'langgraph', 'langchain_core', 'langchain_protocol', 'langsmith', 'ormsgpack', 'xxhash', 'orjson',
             'aiosqlite', 'tenacity', 'jsonpatch', 'jsonpointer', 'packaging', 'requests_toolbelt',
             'zstandard', 'mcp', 'sse_starlette', 'starlette', 'uvicorn', 'httpx_sse', 'dotenv',
-            'pydantic_settings', 'jsonschema', 'jsonschema_specifications', 'referencing',
+            'pydantic_settings', 'jsonschema', 'jsonschema_specifications', 'referencing', 'msgpack',
             'attrs', 'attr', 'rpds', 'rfc3339_validator', 'dingtalk_stream', 'websockets',
         )
         sites = (site, SEED / 'pkg_venv' / 'Lib' / 'site-packages')
@@ -96,12 +103,15 @@ def build_payload(target):
                 tree(item, dest) if item.is_dir() else add(item, dest)
         for path, relative in dependency_files(sites, (
                 'scikit-learn', 'akshare', 'openai', 'langgraph-checkpoint-sqlite',
-                'langgraph', 'mcp', 'dingtalk-stream', 'pyarrow', 'Flask')):
+                'langgraph', 'mcp', 'dingtalk-stream', 'pyarrow', 'Flask', 'msgpack', 'pywin32')):
             add(path, python / 'Lib' / 'site-packages' / relative)
 
         target_full = Path('stagazer_r/full_edition')
         for name in ('full', 'rules_lab', 'rules'):
             tree(FULL / name, target_full / name)
+        for name in ('desktop_trial_services.py', 'desktop_trial_nav.js'):
+            add(FULL/'tools'/name, name)
+        add(PROJECT/'_stockdb.py', '_stockdb.py')
         tree(SEED / 'snapshot', target_full / 'snapshot')
 
         profile = PROJECT / 'stargazer_ml/v5_hybrid/green_common_profile'
@@ -113,10 +123,17 @@ def build_payload(target):
         for manifest in (profile / tarot_manifest, risk / risk_manifest):
             add(manifest, manifest.relative_to(PROJECT))
             document = json.loads(gzip.decompress(manifest.read_bytes()))
-            for name in document.get('frozen_inputs', document):
+            for name, expected in document.get('frozen_inputs', document).items():
                 path = (PROJECT / name).resolve()
                 if not path.is_relative_to(PROJECT) or 'dist' in Path(name).parts:
                     raise ValueError('Unexpected frozen input: ' + name)
+                if isinstance(expected, dict):
+                    expected = expected.get('sha256')
+                if isinstance(expected, str) and re.fullmatch(r'[a-fA-F0-9]{64}', expected):
+                    with path.open('rb') as stream:
+                        actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    if actual.lower() != expected.lower():
+                        raise ValueError('Frozen input hash mismatch: '+name)
                 add(path, name)
 
         for folder in (DESKTOP, profile, risk, risk / 'index_minutes_v1'):
@@ -138,16 +155,53 @@ def build_payload(target):
                      'i34_cninfo_download_links.txt', 'i34_stock_linkage_v1.py'):
             item = impact / 'i34_demo' / name
             add(item, item.relative_to(PROJECT))
+        required=['stargazer_desktop/daily_tarot_v1.py','stargazer_desktop/deepseek_api.py',
+                  'stagazer_r/full_edition/full/chat_sessions.py',
+                  'stagazer_r/full_edition/full/status_reports.py',
+                  'stagazer_r/full_edition/full/static/status.js',
+                  'stagazer_r/full_edition/full/static/conversations.js',
+                  'stagazer_r/full_edition/full/static/workspaces.css',
+                  'stagazer_r/full_edition/full/trial_agent.py',
+                  'stagazer_r/full_edition/full/current_strategy.md',
+                  'stagazer_r/full_edition/full/chart_annotations.py',
+                  'stagazer_r/full_edition/full/chart_views.py',
+                  'stagazer_r/full_edition/full/static/drawings.js',
+                  'stagazer_r/full_edition/full/static/workbench.js',
+                  'stagazer_r/full_edition/full/chart_price_map.py',
+                  'stagazer_r/full_edition/full/daily_tarot_task.py',
+                  'stagazer_r/full_edition/full/notification_journal.py',
+                  'stagazer_r/full_edition/full/trial_migration.py']
+        if any(name not in inventory for name in required):
+            raise ValueError('Daily tarot/notification payload is incomplete')
+        bundle.writestr('payload_manifest.json', json.dumps(dict(
+            version='STRUCTURE_TRIAL_20261211_V35', python=sys.version, files=inventory),
+            ensure_ascii=False, sort_keys=True))
+    target.with_suffix('.manifest.json').write_text(json.dumps(inventory, sort_keys=True), encoding='utf-8')
+    with zipfile.ZipFile(target) as verify:
+        for name, entry in inventory.items():
+            if hashlib.sha256(verify.read(name)).hexdigest() != entry['sha256']:
+                raise ValueError('Payload verification failed: '+name)
+    print(f'Verified payload: {len(inventory)} files', flush=True)
 
 
 def main():
+    global OUT, WORK
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output-dir', type=Path, default=PROJECT/'output/stargazer_full_trial_20261130')
+    parser.add_argument('--work-dir', type=Path, default=FULL/'_tmp/desktop_trial_build_20261130')
+    args = parser.parse_args()
+    OUT, WORK = args.output_dir.resolve(), args.work_dir.resolve()
+    if (not OUT.is_relative_to(PROJECT/'output') or OUT == PROJECT/'output/stargazer_full_trial'
+            or not WORK.is_relative_to(FULL/'_tmp')):
+        raise ValueError('Build output/work paths must be isolated candidate directories')
+    if (OUT/'StargazerFullTest.exe').exists():
+        raise ValueError('Candidate EXE already exists; choose a new output directory')
     WORK.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     boot = PROJECT / 'tmp' / 'full_trial_boot'
     boot.mkdir(parents=True, exist_ok=True)
     payload = WORK / 'desktop_trial_payload.zip'
-    if '--reuse-payload' not in sys.argv:
-        build_payload(payload)
+    build_payload(payload)
     print(f'Payload ready: {payload.stat().st_size:,} bytes', flush=True)
     subprocess.run([
         sys.executable, '-m', 'PyInstaller', '--noconfirm', '--onefile', '--windowed',
@@ -158,6 +212,10 @@ def main():
         '--add-data', f'{FULL / "tools/desktop_trial_services.py"};.',
         '--add-data', f'{FULL / "tools/desktop_trial_nav.js"};.',
         '--add-data', f'{FULL / "full/webapp.py"};.',
+        '--add-data', f'{FULL / "rules_lab/rules.py"};trial_rules_lib',
+        *[arg for name in ('unified_live.py', 'board_monitor.py', 'strong_touch.py', 'tarot_shadow.py')
+          for arg in ('--add-data', f'{FULL / "full" / name};trial_full')],
+        '--add-data', f'{FULL / "full/static/index.html"};trial_rules_ui',
         '--add-data', f'{PROJECT / "_stockdb.py"};.',
         '--add-data', f'{Path(sys.prefix) / "Lib/site-packages/msgpack"};trial_msgpack',
         str(FULL / 'tools' / 'desktop_trial_launcher.py'),

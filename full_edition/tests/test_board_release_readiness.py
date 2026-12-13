@@ -2,6 +2,7 @@
 from datetime import datetime
 from pathlib import Path
 import sys
+import os
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -20,6 +21,9 @@ class BoardReadiness(unittest.TestCase):
         patch.object(strong_pool, 'STORE', store).start()
         patch.object(strong_pool, 'PROD_DATA', store / 'production-fixture').start()
         patch.object(strong_pool, 'PROD_ROOT', store / 'production-fixture/postclose_risk/strong_sector').start()
+        patch.dict(os.environ,{'STARGAZER_TRIAL_SHARED_STATE':str(store/'notifications')}).start()
+        read=strong_pool._read
+        patch.object(strong_pool,'_read',side_effect=lambda path:{} if Path(path).name=='trial_import.json' else read(path)).start()
         self.channel = patch.object(board_monitor, 'push_config', return_value=dict(channel='none')).start()
         self.now = datetime(2026, 11, 26, 10, tzinfo=strong_pool.ZONE)
 

@@ -48,9 +48,8 @@ def build_day(runtime, day, read_day):
         files[path.relative_to(root).as_posix()] = path.read_bytes()
     if not pools:
         return None
-    alerts_path = root / 'alerts.json'
-    alerts = json.loads(alerts_path.read_bytes()) if alerts_path.exists() else {}
-    notices = {k: v for k, v in alerts.items() if str(v.get('cutoff', ''))[:8] == str(day)}
+    from strong_alert_history_v1 import read
+    notices = read(root, day)
     rows = {}
     for pool in pools:
         for row in pool['rows']:

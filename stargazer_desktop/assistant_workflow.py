@@ -160,7 +160,7 @@ def requested_count(message):
 
 
 def requested_analysis_codes(message):
-    if not re.search(r'分析|怎么样|怎么看|如何|风险|评估|评分|模型|帮我看|好不好|值得|能买吗|能不能买|黄金|共振|节点|关注区', message):
+    if not re.search(r'分析|怎么样|怎么看|如何|风险|评估|评分|模型|帮我看|好不好|值得|能买吗|能不能买|黄金|分割位|买点|共振|节点|关注区|Pyxis|Tarot', message, re.I):
         return []
     return list(dict.fromkeys(re.findall(r'(?<!\d)(?:00|30|60|68)\d{4}(?!\d)', message)))[:5]
 

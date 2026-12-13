@@ -57,7 +57,7 @@
 <body>
 <div class="app-shell">
 <header class="topbar">
-  <div class="brand"><span>STARGAZER</span><small>完整版 · RULES DESK</small></div>
+  <div class="brand"><span>Stargazer</span></div>
   <nav class="main-nav" id="mainNav">
     <button data-p="overview" class="active">总览</button>
     <button data-p="plan">交易计划</button>
@@ -443,12 +443,12 @@ async function openPushModal(){
   const render=()=>{
     const ch=$('#pushCh').value;
     $('#pushFields').innerHTML = ch==='dingtalk'
-      ? `<label class="field-hint">钉钉 Webhook${c.dingtalk_webhook_set?'（已配置 '+c.dingtalk_webhook_tail+'）':''}</label>
+      ? `<label class="field-hint">钉钉 Webhook${c.dingtalk_webhook_set?'（已配置）':''}</label>
          <input id="dtWebhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=…" style="width:100%;background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:7px;color:#e4e8eb;margin-top:4px">
          <label class="field-hint" style="margin-top:10px">加签 Secret${c.dingtalk_secret_set?'（已配置）':''}（可选）</label>
          <input id="dtSecret" placeholder="SEC…" style="width:100%;background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:7px;color:#e4e8eb;margin-top:4px">`
       : ch==='pushplus'
-      ? `<label class="field-hint">Pushplus Token${c.pushplus_token_set?'（已配置 '+c.pushplus_token_tail+'）':''}</label>
+      ? `<label class="field-hint">Pushplus Token${c.pushplus_token_set?'（已配置）':''}</label>
          <input id="ppToken" placeholder="token" style="width:100%;background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:7px;color:#e4e8eb;margin-top:4px">`
       : `<div class="empty compact">不推送：提醒只进本地收件箱（盘中监控页可见）。</div>`;
   };
@@ -480,7 +480,7 @@ async function savePushSilent(){
 async function loadPushView(){
   const c=await api('/api/push/config').catch(()=>null);
   if(!c) return;
-  const txt={none:'不推送（仅本地收件箱）',dingtalk:'钉钉机器人 '+(c.dingtalk_webhook_set?c.dingtalk_webhook_tail:'未配置'),pushplus:'Pushplus '+(c.pushplus_token_set?c.pushplus_token_tail:'未配置')}[c.channel]||c.channel;
+  const txt={none:'不推送（仅本地收件箱）',dingtalk:'钉钉 Webhook '+(c.dingtalk_webhook_set?'已配置':'未配置'),pushplus:'Pushplus '+(c.pushplus_token_set?'已配置':'未配置')}[c.channel]||c.channel;
   for(const id of ['pushChannelView','pushChannelView2']){const el=$('#'+id); if(el) el.textContent=txt;}
 }
 
@@ -732,7 +732,7 @@ async function showInbox(){
   const tb=$('#inboxTbl'); if(!tb) return;
   const rows=(ib.messages||[]).slice(-30).reverse();
   if(!rows.length){tb.innerHTML='<tr><td><div class="empty compact">暂无提醒</div></td></tr>';return;}
-  tb.innerHTML='<tr><th>时间</th><th>代码</th><th>类型</th><th>送达</th></tr>'+rows.map(m=>`<tr><td>${fmtTs(m.sent_at)}</td><td><b>${m.code||''}</b></td><td>${KIND_CN[m.kind]||m.kind||''}</td><td><span class="pill ${m.delivery==='SENT'?'green':'orange'}">${m.delivery||''}</span></td></tr>`).join('');
+  tb.innerHTML='<tr><th>时间</th><th>代码</th><th>类型</th><th>本地模拟回执（不发送外部通知）</th></tr>'+rows.map(m=>`<tr><td>${fmtTs(m.sent_at)}</td><td><b>${m.code||''}</b></td><td>${KIND_CN[m.kind]||m.kind||''}</td><td><span class="pill orange">${m.delivery==='SENT'?'已写入本地模拟收件箱':m.delivery==='LOCAL_ONLY'?'仅本地模拟':esc(m.delivery||'')}</span></td></tr>`).join('');
 }
 
 /* ================= 持仓（模拟） ================= */
@@ -766,7 +766,7 @@ async function pagePositions(){
 
 /* ================= 策略规则 ================= */
 function fieldOptions(sec, sel){
-  const order=['日K选股','黄金观察区','量比与换手','5分钟监控','15分钟监控','30分钟监控'];
+  const order=['日K选股','量比与累计','黄金观察区','5分钟监控','15分钟监控','30分钟监控','分钟监控'];
   const cats={};
   for(const [k,v] of Object.entries(UI)){
     const selOk = sec==='selection' ? v.category==='日K选股' : v.category!=='日K选股';
@@ -776,19 +776,28 @@ function fieldOptions(sec, sel){
   const keys=Object.keys(cats).sort((a,b)=>(order.indexOf(a)<0?99:order.indexOf(a))-(order.indexOf(b)<0?99:order.indexOf(b)));
   return keys.map(cat=>`<optgroup label="── ${cat} ──">${cats[cat].map(([k,v])=>`<option value="${k}" ${k===sel?'selected':''}>${esc(v.label||k)}</option>`).join('')}</optgroup>`).join('');
 }
+function shiftRuleValue(value,power){
+  if(!power||!Number.isFinite(value))return value;
+  const [digits,exponent='0']=String(value).split('e');
+  return Number(digits+'e'+(Number(exponent)+power));
+}
+function showRuleValue(field,value){
+  return shiftRuleValue(value,-(UI[field]?.display_power||0));
+}
 function condRow(sec, c){
   const div=document.createElement('div'); div.className='cond';
-  const m=c.field?(UI[c.field]||{}):{};
+  const hint=m=>[m.period,m.note||m.hint].filter(Boolean).join(' · ');
+  const m=UI[c.field]||{};
   div.innerHTML=`<select class="f">${fieldOptions(sec,c.field)}</select>
     <select class="o">${['>=','<=','>','<','==','!='].map(o=>`<option ${o===c.op?'selected':''}>${o}</option>`).join('')}</select>
-    <input class="v" value="${c.value??''}" placeholder="阈值">
+    <input class="v" value="${esc(showRuleValue(c.field,c.value)??'')}" placeholder="阈值">
     <span class="unit">${m.unit||''}</span>
-    <span class="hint">${m.period||''}${m.window?(' · 需 '+m.window+' 数据'):''}${m.hint?(' · '+m.hint):''}</span>
+    <span class="hint">${esc(hint(m))}</span>
     <button class="icon-btn del" title="删除条件">✕</button>`;
   div.querySelector('.f').onchange=e=>{
     const mm=UI[e.target.value]||{};
     div.querySelector('.unit').textContent=mm.unit||'';
-    div.querySelector('.hint').textContent=(mm.period||'')+(mm.window?(' · 需 '+mm.window+' 数据'):'')+(mm.hint?(' · '+mm.hint):'');
+    div.querySelector('.hint').textContent=hint(mm);
     renderSentence();
   };
   div.querySelector('.o').onchange=renderSentence;
@@ -798,14 +807,19 @@ function condRow(sec, c){
 }
 function collect(sec){
   const root=$(sec==='selection'?'#selConds':'#trigConds');
-  const children=[...root.querySelectorAll('.cond')].map(d=>({field:d.querySelector('.f').value,op:d.querySelector('.o').value,value:Number(d.querySelector('.v').value)}));
+  const children=[...root.querySelectorAll('.cond')].map(d=>{
+    const field=d.querySelector('.f').value;
+    const input=d.querySelector('.v').value.trim();
+    return {field,op:d.querySelector('.o').value,
+      value:input?shiftRuleValue(Number(input),UI[field]?.display_power||0):null};
+  });
   return {op:$(sec==='selection'?'#selLogic':'#trigLogic').value==='all'?'AND':'OR', children};
 }
 function sentenceOf(sec){
   const c=collect(sec);
   if(!c.children.length) return '（还没有条件，点「+ 加条件」）';
   const j=c.op==='AND'?' <i>且</i> ':' <i>或</i> ';
-  return c.children.map(x=>{const m=UI[x.field]||{};return `<b>${esc(m.label||x.field)}</b> ${x.op} <b>${x.value}</b>${m.unit?(' '+m.unit):''}`;}).join(j);
+  return c.children.map(x=>{const m=UI[x.field]||{};return `<b>${esc(m.label||x.field)}</b> ${x.op} <b>${showRuleValue(x.field,x.value)??'未填'}</b>${m.unit?(' '+m.unit):''}`;}).join(j);
 }
 function renderSentence(){
   const s1=$('#selSentence'), s2=$('#trigSentence');
@@ -818,60 +832,65 @@ function draftRule(){
   r.notification=r.notification||{};
   const attach=[...$('#trigConds').querySelectorAll('.cond')].filter(d=>d.querySelector('.a')&&d.querySelector('.a').checked).map(d=>d.querySelector('.f').value);
   if(attach.length) r.notification.attach_fields=attach; else delete r.notification.attach_fields;
-  let name=($('#draftName')?$('#draftName').value:'').trim();
-  if(!name) name=RULE.rule_id+'_draft';
-  if(!/^[a-zA-Z][a-zA-Z0-9_]{1,40}$/.test(name)) name=name.replace(/[^a-zA-Z0-9_]/g,'_').replace(/^[^a-zA-Z]+/,'')||'my_rule';
-  r.rule_id=name;
+  if(['lvp_golden','strong_pullback'].includes(RULE.rule_id)) {
+    r.rule_id=RULE.rule_id+'_draft';
+    r.title='自定义 · '+RULE.title.replace('（内置默认）','');
+  }
   return r;
 }
-async function pageStrategy(){
+async function pageStrategy(preferred){
   const epoch=pageEpoch;
   pageShell('策略规则','','<div class="empty">读取规则版本…</div>');
-  const [rs]=await Promise.all([api('/api/rules'),loadFactors()]);
+  const [rs,active]=await Promise.all([api('/api/rules'),api('/api/rule/active'),loadFactors()]);
   if(epoch!==pageEpoch)return;
   pageShell('策略规则','',
-  panel('规则版本',`<div class="logic-line">
-      <select id="ruleRef" style="min-width:280px">${rs.published.map(p=>`<option value="${p.ref}">${p.title?esc(p.title)+' · ':''}${p.ref}</option>`).join('')}${rs.drafts.map(d=>`<option value="${d}">[草稿] ${d}</option>`).join('')}</select>
-      <button class="outline-btn" onclick="loadRule()">载入</button>
+  panel('战法规则',`<div class="logic-line">
+      <select id="ruleRef" style="min-width:280px">${rs.current.map(p=>`<option value="${esc(p.ref)}">${esc(p.title||p.ref)}</option>`).join('')}${rs.drafts.map(d=>`<option value="${esc(d)}" data-draft>[草稿] ${esc(rs.draft_titles?.[d]||d)}</option>`).join('')}</select>
+      <button class="outline-btn" onclick="loadRule(true)">载入</button>
+      <button class="outline-btn" id="deleteRuleDraft" onclick="deleteRuleDraft()" ${rs.drafts.length?'':'disabled'}>删除草稿</button>
+      ${rs.drafts.length?'':'<span class="muted">暂无草稿</span>'}
       <span id="ruleMeta" class="tiny muted"></span>
     </div>
-    <div class="tiny muted" style="padding:0 14px 12px">内置默认：绿盘低吸+黄金分割（lvp_golden，自动取最新已发布版本，GOLDEN_FIB 观察区）。发布后旧版本仍可运行，互不覆盖。</div>`)
-  +spacing+
-  panel('盘后筛选条件（P 日收盘后计算，决定候选名单）',`
+    <div class="tiny muted" style="padding:0 14px 12px">载入后用于新的盘后选股。</div><div id="strategyContract" class="panel-note" hidden></div><div class="strategy-section"><h3>盘后筛选</h3>
     <div class="logic-line">满足 <select id="selLogic" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb"><option value="all">全部条件</option><option value="any">任一条件</option></select>
       <button class="mini-outline" onclick="addCond('selection')">+ 加条件</button></div>
     <div id="selConds"></div>
-    <div class="sentence" id="selSentence"></div>`)
-  +spacing+
-  panel('盘中触发条件（D 日逐根 5 分钟，决定何时提醒）',`
+    <div class="sentence" id="selSentence"></div></div><div class="strategy-section"><h3>盘中触发</h3>
     <div class="logic-line">满足 <select id="trigLogic" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb"><option value="all">全部条件</option><option value="any">任一条件</option></select>
       <button class="mini-outline" onclick="addCond('trigger')">+ 加条件</button></div>
     <div id="trigConds"></div>
     <div class="sentence" id="trigSentence"></div>
-    <div class="panel-note">勾选「随提醒显示」的指标不参与判断，只附在提醒回执里；缺数据的条件显示「待核验」及原因。</div>`)
-  +spacing+
-  panel('草稿 / 预览 / 发布',`<div class="logic-line">
-      版本名 <input id="draftName" placeholder="留空自动命名" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px 8px;color:#e4e8eb;width:180px">
+    <div class="panel-note">勾选「随提醒显示」的指标不参与判断，只附在提醒回执里；缺数据的条件显示「待核验」及原因。</div></div><div class="strategy-section"><h3>编辑与预览</h3><div class="logic-line">
+      规则名称 <input id="draftName" maxlength="80" placeholder="可输入中文" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px 8px;color:#e4e8eb;width:180px">
       <button class="outline-btn" onclick="saveDraft()">保存草稿</button>
       <button class="outline-btn" onclick="previewRule()">预览差异</button>
-      <button class="primary-btn small" onclick="publishRule()">发布为新版本</button>
+      <button class="primary-btn small" onclick="publishRule()">发布规则</button>
       <span class="tiny muted">P 日</span><input id="pDay" value="${STATE.p_day||20261117}" size="9" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
       <span class="tiny muted">D 日</span><input id="dDay" value="${STATE.monitor_day||20261118}" size="9" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
     </div>
-    <div id="previewOut"><div class="empty compact">预览显示：候选增减名单（带每只的指标值）+ 提醒数增减。</div></div>`));
+    <div id="previewOut"><div class="empty compact">预览显示：候选增减名单（带每只的指标值）+ 提醒数增减。</div></div></div>`));
   const sel=$('#ruleRef');
-  const pubsNoDraft=rs.published.map(p=>p.ref);
-  sel.value=defaultRef(pubsNoDraft);
+  const desired=preferred||active.ref;
+  sel.value=[...sel.options].some(o=>o.value===desired)?desired:rs.current.find(r=>r.ref.split('@')[0]===desired?.split('@')[0])?.ref||rs.current[0]?.ref;
   await loadRule();
 }
-async function loadRule(){
-  const select=$('#ruleRef');
+async function loadRule(activate=false,historical=false){
+  const select=$(historical?'#historyRuleRef':'#ruleRef');
   const ref=select?.value;if(!ref)return;
   const r=await api('/api/rule?ref='+encodeURIComponent(ref));
   if(!select.isConnected||select.value!==ref)return;
   if(r.error){toast(r.error,true);return;}
+  if(activate&&!r.draft){
+    const active=await api('/api/rule/active',{ref});
+    if(!active.ok){toast(active.error,true);return;}
+    if(!select.isConnected||select.value!==ref)return;
+    toast('交易计划已载入 '+r.display_title);
+  }
   RULE=r.rule; CURRENT_REF=ref;
-  $('#ruleMeta').textContent=`${RULE.rule_id}@${RULE.version||'draft'} · ${RULE.status||'DRAFT'} · sha ${(RULE.sha256||'—').slice(0,12)} · 观察区 ${RULE.zone&&RULE.zone.type||'—'}`;
+  const contract=$('#strategyContract');contract.hidden=!RULE.events?.structure_version;
+  contract.textContent='现行战法：强势池与日线资格 → 绿盘低吸 → 黄金强共振与缠论结构核对。首次严格跌超3%，R/F0与A/B按现行结构顺序判断；首次试探在黄金带外仍可提醒并注明。15分钟仅作辅助，60交易日历史低点单列。下面为可编辑的附加条件。';
+  $('#draftName').value=['lvp_golden','strong_pullback'].includes(RULE.rule_id)?'':r.display_title||RULE.title;
+  $('#ruleMeta').textContent=r.draft?'草稿 · 尚未载入':'当前已发布规则';
   const sc=$('#selConds'); sc.innerHTML='';
   RULE.selection.children.forEach(c=>sc.appendChild(condRow('selection',c)));
   $('#selLogic').value=RULE.selection.op==='OR'?'any':'all';
@@ -901,22 +920,81 @@ function addCond(sec){
   renderSentence();
 }
 async function saveDraft(){
-  const r=draftRule();
-  const resp=await api('/api/rule/draft',{rule:r});
-  toast(resp.ok?('草稿已保存：'+r.rule_id+'（重启后可找回）'):('保存失败：'+resp.error),!resp.ok);
+  const resp=await api('/api/rule/draft',{rule:draftRule(),name:$('#draftName').value,source_ref:CURRENT_REF});
+  toast(resp.ok?('草稿已保存 · '+resp.title):('保存失败：'+resp.error),!resp.ok);
+  if(resp.ok&&activePage==='strategy')await pageStrategy(resp.rule_id);
+}
+async function deleteRuleDraft(){
+  const select=$('#ruleRef');
+  const option=select?.selectedOptions[0];
+  const currentDraft=option?.hasAttribute('data-draft')?option.value:'';
+  modal('删除草稿',
+    `<div class="panel-note">请选择要删除的草稿。已发布版本和历史计划会保留。</div>
+     <label class="logic-line">草稿 <select id="deleteDraftRef" disabled><option value="">正在读取草稿…</option></select></label>
+     <div class="panel-note" id="deleteDraftStatus" role="status" hidden></div>`,
+    '<button class="outline-btn" onclick="closeModal()">取消</button><button class="primary-btn" id="confirmDeleteDraft" disabled>确认删除</button>');
+  const picker=$('#deleteDraftRef'), button=$('#confirmDeleteDraft'), status=$('#deleteDraftStatus');
+  try{
+    const result=await api('/api/rules');
+    if(!picker.isConnected)return;
+    if(!Array.isArray(result.drafts))throw Error(result.error||'草稿清单读取失败');
+    picker.replaceChildren(new Option(result.drafts.length?'请选择草稿':'没有可删除的草稿',''));
+    for(const ref of result.drafts)picker.add(new Option(result.draft_titles?.[ref]||ref,ref));
+    if(result.drafts.includes(currentDraft))picker.value=currentDraft;
+    picker.disabled=!result.drafts.length;
+  }catch(error){
+    if(!picker.isConnected)return;
+    picker.replaceChildren(new Option('草稿清单读取失败',''));
+    status.hidden=false;
+    status.textContent=error.message;
+    return;
+  }
+  picker.onchange=()=>{button.disabled=!picker.value;status.hidden=true;};
+  picker.onchange();
+  button.onclick=async()=>{
+    const ref=picker.value;
+    if(!ref)return;
+    const name=picker.selectedOptions[0].textContent;
+    picker.disabled=true;
+    button.disabled=true;
+    button.textContent='删除中…';
+    const resp=await api('/api/rule/draft/delete',{rule_id:ref})
+      .catch(error=>({ok:false,error:'删除请求失败，请重试（'+error.message+'）'}));
+    if(!resp.ok){
+      if(button.isConnected){
+        status.hidden=false;
+        status.textContent=resp.error||'删除失败，请重试';
+        picker.disabled=false;
+        button.disabled=false;
+        button.textContent='确认删除';
+      }else toast(resp.error||'删除失败，请重试',true);
+      return;
+    }
+    if(button.isConnected)closeModal();
+    toast('草稿已删除 · '+name);
+    if(!select.isConnected)return;
+    if(CURRENT_REF===ref||!CURRENT_REF){
+      CURRENT_REF=null;
+      await pageStrategy();
+    }else{
+      const wasSelected=select.value===ref;
+      [...select.options].find(item=>item.value===ref&&item.hasAttribute('data-draft'))?.remove();
+      if(wasSelected)select.value=CURRENT_REF;
+    }
+  };
 }
 async function previewRule(){
   const r=draftRule();
   const out=$('#previewOut');
   out.innerHTML='<div class="empty compact">预览计算中…</div>';
-  const pv=await api('/api/rule/preview',{rule:r,p_day:+$('#pDay').value,d_day:+$('#dDay').value});
+  const pv=await api('/api/rule/preview',{rule:r,base:CURRENT_REF?.includes('@')?CURRENT_REF:undefined,p_day:+$('#pDay').value,d_day:+$('#dDay').value});
   if(!pv.ok){out.innerHTML=`<div class="error-view"><b>预览失败</b><span>${esc(pv.error)}</span></div>`;return;}
-  const mkLi=(x,vals)=>{const ks=Object.entries(vals).filter(([k,v])=>v!=null).slice(0,3);return `<li><b>${x.code}</b>${ks.map(([k,v])=>` <span class="tiny muted">${esc((UI[k]||{}).label||k)}=${typeof v==='number'?+v.toFixed(4):v}</span>`).join('')}</li>`;};
+  const mkLi=(x,vals)=>{const ks=Object.entries(vals).filter(([k,v])=>v!=null).slice(0,3);return `<li><b>${x.code}</b>${ks.map(([k,v])=>` <span class="tiny muted">${esc((UI[k]||{}).label||k)}=${esc(showRuleValue(k,v))} ${esc(UI[k]?.unit||'')}</span>`).join('')}</li>`;};
   const trig=pv.trigger||{};
   out.innerHTML=`
     <div class="kv" style="border-bottom:1px solid #252a2d">
       <div class="row2"><span>候选数变化（P 日 ${pv.p_day}）</span><b>${pv.base_n} → ${pv.edited_n}（新增 ${pv.gained.length} · 移除 ${pv.lost.length}）</b></div>
-      <div class="row2"><span>盘中提醒（D 日 ${pv.d_day}）</span><b>${trig.error?('无法计算：'+esc(trig.error)):((trig.base??'—')+' → '+(trig.edited??'—')+' 条')}</b></div>
+      <div class="row2"><span>盘中提醒（D 日 ${pv.d_day}）</span><b>${trig.error?('无法计算：'+esc(trig.error)):((trig.base?.touches??'—')+' → '+(trig.edited?.touches??'—')+' 条')}</b></div>
       ${pv.unknown_values?`<div class="row2"><span>待核验</span><b class="orange-text">${pv.unknown_values} 只股票有指标缺数据</b></div>`:''}
     </div>
     <div class="diff-grid">
@@ -926,26 +1004,25 @@ async function previewRule(){
 }
 async function publishRule(){
   if(!confirm('发布为新版本？已冻结计划仍绑定原版本。'))return;
-  const r=draftRule();
-  const saved=await api('/api/rule/draft',{rule:r});
+  const saved=await api('/api/rule/draft',{rule:draftRule(),name:$('#draftName').value,source_ref:CURRENT_REF});
   if(!saved.ok){toast('保存草稿失败：'+saved.error,true);return;}
-  const resp=await api('/api/rule/publish',{rule_id:r.rule_id});
+  const resp=await api('/api/rule/publish',{rule_id:saved.rule_id});
   toast(resp.ok?('已发布 '+resp.ref):('发布失败：'+resp.error),!resp.ok);
-  if(resp.ok){CURRENT_REF=resp.ref;if(activePage==='strategy')go('strategy');}
+  if(resp.ok&&activePage==='strategy')await pageStrategy(resp.ref);
 }
 
 /* ================= 复盘 · 研究 ================= */
 let revTab='ledger';
 const KIND_SAMPLE_CN={TRIGGERED:'已触发',POOLED_NOT_TRIGGERED:'未触发',FILTERED_OUT:'未入池',MISSING_DATA:'缺数据',NO_FILL:'触发未成交'};
 async function pageReview(){
-  const tabs=[['ledger','复盘账本'],['bt','回测'],['research','因子研究'],['mine','因子挖掘']];
+  const tabs=[['ledger','复盘账本'],['bt','回测'],['research','单因子研究'],['mine','因子挖掘'],['history','历史结果']];
   pageShell('复盘 · 研究','',
   `<div class="review-tabs">${tabs.map(([k,l])=>`<button class="${revTab===k?'active':''}" onclick="revTab='${k}';pageReview()">${l}</button>`).join('')}</div><div id="revBody"></div>`);
   const B=$('#revBody');
   if(revTab==='ledger'){
     const r=await api('/api/review');
     if(!B.isConnected)return;
-    if(!r.ok){B.innerHTML=panel('复盘账本','<div class="empty">先运行一次。</div>');return;}
+    if(!r.ok){B.innerHTML=panel('复盘账本','<div class="empty">暂无历史回放记录，运行历史回放后可在这里查看。</div>');return;}
     const s=r.summary||{};
     const kinds=Object.entries(s.sample_kind_counts||{});
     B.innerHTML=panel('复盘账本（运行 '+r.run_id+'）',`<div class="kv">
@@ -958,30 +1035,70 @@ async function pageReview(){
   }else if(revTab==='bt'){
     B.innerHTML=panel('策略回测（对最近运行的触位信号模拟成交）',`<div class="button-row" style="padding:12px 14px"><button class="primary-btn small" onclick="doBacktest()">回测最近运行</button><span id="btState" class="tiny muted"></span></div><div id="btOut"><div class="empty compact">费用口径：佣金 0.025% + 双边滑点 0.1% + 盈利卖出印花税 0.05%；T+1 严格出场。</div></div>`);
   }else if(revTab==='research'){
-    B.innerHTML=panel('因子研究（单因子 IC 检验）',`<div class="logic-line">
-        <select id="factorName" style="min-width:260px;background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb"></select>
-        公式 <input id="factorExpr" value="ret_5d / atr14" size="18" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
-        P 日（逗号分隔）<input id="factorP" value="${recentDaysStr(3)}" size="20" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
-        <button class="primary-btn small" onclick="doFactor()">多日评估</button>
+    B.innerHTML=panel('单因子研究',`<div class="research-form">
+        <label>研究因子<select id="factorName"></select></label>
+        <label class="research-formula">因子公式<input id="factorExpr" spellcheck="false" value="ret_5d"></label>
+        ${researchDates('factor','factorP',3)}
+        <div class="research-actions"><button class="primary-btn small" onclick="runResearch(this,doFactor)">开始评估</button><button class="outline-btn" onclick="runResearch(this,doFactorLibrary)">评估整个因子库</button><span role="status" id="factorState" class="muted"></span></div>
       </div>
-      <div class="logic-line"><button class="outline-btn" onclick="doFactorLibrary()">因子库总览（全部因子一次评估）</button><span class="tiny muted">首次约数分钟，结果有缓存</span></div>
       <div class="panel-note">IC = 因子值与次日收益的按日 Spearman 相关；「待核验」表示当日样本窗口未成熟或缺数据。</div>
-      <div id="factorOut"></div>`);
+      <div id="factorOut"><div class="empty compact">选择因子和日期，运行后查看样本覆盖与相关性。单日结果只作截面探索。</div></div>`);
     fillFactorNames();
+    initResearchDates('factor','factorP');
+  }else if(revTab==='history'){
+    B.innerHTML=panel('研究历史结果','<div id="researchHistory" class="research-history">正在读取…</div>');
+    loadResearchHistory();
   }else{
-    B.innerHTML=panel('因子挖掘（因子族组合搜索，嵌套留出防前视）',`<div class="logic-line">
-        测试日（逗号分隔）<input id="mineDays" value="${recentDaysStr(5)}" size="26" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
-        purge <input id="minePurge" value="1" size="3" style="background:#0c0e0f;border:1px solid #343a3e;border-radius:3px;padding:5px;color:#e4e8eb">
-        <button class="primary-btn small" onclick="doMine()">开始挖掘</button><span id="mineState" class="tiny muted"></span>
+    B.innerHTML=panel('因子挖掘',`<div class="research-form">
+        ${researchDates('mine','mineDays',5)}
+        <label>训练与测试间隔（交易日）<input id="minePurge" type="number" min="1" max="60" value="1"></label>
+        <div class="research-actions"><button class="primary-btn small" onclick="runResearch(this,doMine)">开始挖掘</button><span id="mineState" role="status" class="muted"></span></div>
       </div>
       <div class="panel-note">训练窗与测试日间隔 purge 个交易日；候选默认 pending，过门槛（|IC|>0.03 且正 IC 折 ≥ 2/3）才可晋级。</div>
       <div id="mineOut"></div>`);
+    initResearchDates('mine','mineDays');
   }
 }
+let researchCalendar=[];
+function researchDates(prefix,target,n){
+  const days=(STATE.recent_days||[]).slice(-n),iso=d=>String(d||'').replace(/(\d{4})(\d{2})(\d{2})/,'$1-$2-$3');
+  return `<div class="research-dates" data-prefix="${prefix}"><div class="button-row"><button class="outline-btn" onclick="researchRange('${prefix}','${target}',0)">单日</button><button class="outline-btn" onclick="researchRange('${prefix}','${target}',1)">最近1个月</button><button class="outline-btn" onclick="researchRange('${prefix}','${target}',3)">最近3个月</button></div><div class="research-date-row"><label>开始交易日<input type="date" id="${prefix}Start" value="${iso(days[0])}"></label><label>结束交易日<input type="date" id="${prefix}End" value="${iso(days.at(-1))}"></label></div><p class="muted" id="${prefix}DateNote">正在读取可用交易日…</p><details><summary>自定义交易日</summary><label>按逗号分隔，支持单个交易日<textarea id="${target}" rows="2">${days.join(',')}</textarea></label></details></div>`;
+}
+async function initResearchDates(prefix,target){
+  const note=$('#'+prefix+'DateNote'),form=note.closest('.research-form'),controls=[...form.querySelectorAll('.research-dates button,.research-dates input,.research-dates textarea,.research-actions button')];
+  researchCalendar=[];controls.forEach(control=>control.disabled=true);
+  try{const data=await api('/api/research/calendar');if(!data.ok)throw Error(data.error);if(!note.isConnected)return;researchCalendar=data.days;const days=data.days.slice(prefix==='factor'?-3:-5),iso=d=>String(d).replace(/(\d{4})(\d{2})(\d{2})/,'$1-$2-$3');$('#'+prefix+'Start').value=iso(days[0]);$('#'+prefix+'End').value=iso(days.at(-1));$('#'+target).value=days.join(',');note.textContent='可用交易日 '+data.days[0]+' — '+data.days.at(-1)+'；逐股覆盖与标签成熟情况见研究结果';for(const id of [prefix+'Start',prefix+'End'])$('#'+id).onchange=()=>syncResearchDates(prefix,target);controls.forEach(control=>control.disabled=false);}
+  catch(error){if(note.isConnected){note.textContent='交易日读取失败：'+error.message;const retry=document.createElement('button');retry.type='button';retry.textContent='重试读取';retry.className='outline-btn';retry.onclick=()=>initResearchDates(prefix,target);note.append(retry);}}
+}
+function syncResearchDates(prefix,target){
+  const start=Number($('#'+prefix+'Start').value.replaceAll('-','')),end=Number($('#'+prefix+'End').value.replaceAll('-',''));
+  $('#'+target).value=researchCalendar.filter(d=>d>=start&&d<=end).join(',');
+}
+function researchRange(prefix,target,months){
+  const last=researchCalendar.at(-1);if(!last){toast('请先读取可用交易日',true);return;}
+  const s=String(last),date=new Date(Date.UTC(+s.slice(0,4),+s.slice(4,6)-1,1)),day=+s.slice(6);
+  date.setUTCMonth(date.getUTCMonth()-months);const endOfMonth=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();date.setUTCDate(Math.min(day,endOfMonth));
+  $('#'+prefix+'Start').value=date.toISOString().slice(0,10);$('#'+prefix+'End').value=s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6);syncResearchDates(prefix,target);
+}
+function researchDays(id){
+  const raw=$('#'+id).value.split(/[,，\s]+/).filter(Boolean);
+  if(!raw.length||raw.some(d=>!/^\d{8}$/.test(d)||!researchCalendar.includes(Number(d))))throw Error('请选择行情已覆盖的有效交易日，日期格式为YYYYMMDD');
+  return [...new Set(raw.map(Number))].sort();
+}
+async function runResearch(button,fn){
+  const form=button.closest('.research-form'),label=button.textContent;form.querySelectorAll('button').forEach(b=>b.disabled=true);button.textContent='正在运行…';
+  try{await fn();}catch(error){toast(error.message,true);const out=$('#factorOut')||$('#mineOut');if(out)out.innerHTML='<div class="error-view"><b>研究未完成</b><span>'+esc(error.message)+'</span></div>';}
+  finally{if(form.isConnected){form.querySelectorAll('button').forEach(b=>b.disabled=false);button.textContent=label;}}
+}
+async function loadResearchHistory(){
+  const host=$('#researchHistory');try{const data=await api('/api/research/history');if(!data.ok)throw Error(data.error);if(!host.isConnected)return;host.innerHTML=data.items.map(item=>`<article><b>${esc(item.title)}</b><p class="muted">${esc(item.updated_at)} · ${esc(item.summary)}</p><button class="outline-btn" onclick="readResearchResult('${item.id}')">查看完整结果</button><button class="outline-btn" onclick="parent.postMessage({type:'stargazer-research-agent',id:'${item.id}'},'*')">交给助手分析</button></article>`).join('')||'<p>暂无已完成研究。</p>';}catch(error){host.textContent=error.message;}
+}
+async function readResearchResult(id){const data=await api('/api/research/history?id='+id);if(!data.ok){toast(data.error,true);return;}modal('研究结果',`<pre class="research-result-json">${esc(JSON.stringify(data.result,null,2))}</pre>`);}
 function fillFactorNames(){
   const lib={'动量':{mom_5d:'近5日涨幅',mom_20d:'近20日涨幅',mom_60d:'近60日涨幅'},'深度':{drawdown_60h:'距60日高点回撤',drawdown_20h:'距20日高点回撤'},'波动':{vol_atr14:'14日波幅',vol_adj_mom:'波动调整动量'},'量能':{volratio_5_20:'5日量/20日量',turnover_proxy:'近似换手'},'趋势':{ma20_above:'收盘>MA20',ma20_slope:'MA20斜率'},'位置':{rsi6_d:'日K RSI(6)',macd_hist_d:'日K MACD柱'}};
   $('#factorName').innerHTML=Object.entries(lib).map(([f,items])=>`<optgroup label="── ${f} ──">${Object.entries(items).map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</optgroup>`).join('');
   $('#factorName').onchange=pickFactor;
+  pickFactor();
 }
 function pickFactor(){
   const name=$('#factorName').value;
@@ -993,7 +1110,7 @@ async function doBacktest(){
   status.textContent='回测中…';
   const r=await api('/api/backtest/run',{});
   if(!out.isConnected)return;
-  if(!r.ok){out.innerHTML=`<div class="error-view"><b>回测失败</b><span>${esc(JSON.stringify(r).slice(0,300))}</span></div>`;status.textContent='失败';return;}
+  if(!r.ok){out.innerHTML=r.needs_replay?`<div class="panel-note">${esc(r.note)} <a href="/trial-module/replay">打开历史回放</a></div>`:`<div class="error-view"><b>回测失败</b><span>${esc(JSON.stringify(r).slice(0,300))}</span></div>`;status.textContent=r.needs_replay?'等待历史回放记录':'失败';return;}
   const s=r.summary;
   let hold='';
   for(const k of ['1','3','5']){
@@ -1019,26 +1136,28 @@ async function doBacktest(){
 async function doFactorLibrary(){
   const out=$('#factorOut');
   out.innerHTML='<div class="empty compact">评估因子库全部因子（首次约数分钟）…</div>';
-  const days=$('#factorP').value.split(',').map(x=>+x.trim()).filter(Boolean);
+  const days=researchDays('factorP');
   const r=await api('/api/research/library',{days});
+  if(!out.isConnected)return;
   if(!r.ok){out.innerHTML=`<div class="error-view"><b>评估失败</b><span>${esc(JSON.stringify(r).slice(0,300))}</span></div>`;return;}
   const fams={};
   for(const row of r.rows){(fams[row.family]=fams[row.family]||[]).push(row);}
   out.innerHTML=Object.entries(fams).map(([fam,rows])=>`
     <div class="section-title" style="margin-top:10px"><span>${esc(fam)}</span></div>
     <div class="table-wrap"><table><tr><th>因子</th><th>公式</th><th>IC</th><th>样本</th><th>状态</th></tr>
-    ${rows.map(x=>`<tr><td><b>${esc(x.label)}</b> <span class="tiny muted">${x.name}</span></td><td class="mono">${esc(x.expr)}</td><td><b class="${(x.ic??0)>0?'green':'red'}">${x.ic!=null?x.ic:'—'}</b></td><td>${x.n??'—'}</td><td>${x.ok?'<span class="pill green">已评估</span>':`<span class="pill orange">${esc((x.error||'').slice(0,40))}</span>`}</td></tr>`).join('')}
+    ${rows.map(x=>`<tr><td><b>${esc(x.label)}</b> <span class="tiny muted">${x.name}</span></td><td class="mono">${esc(x.expr)}</td><td><b class="${(x.ic??0)>0?'green':'red'}">${x.ic!=null?x.ic:'—'}</b></td><td>${x.n??'—'}</td><td>${x.ok&&x.ic!=null?'<span class="pill green">已评估</span>':`<span class="pill orange">${x.ok?'待核验':esc((x.error||'').slice(0,40))}</span>`}</td></tr>`).join('')}
     </table></div>`).join('');
 }
 async function doMine(){
   const status=$('#mineState'),out=$('#mineOut');
   status.textContent='挖掘中（约 1 分钟）…';
-  const days=$('#mineDays').value.split(',').map(x=>+x.trim()).filter(Boolean);
+  const days=researchDays('mineDays');
   const r=await api('/api/research/mine',{days,purge:+$('#minePurge').value||1});
   if(!out.isConnected)return;
   if(!r.ok){out.innerHTML=`<div class="error-view"><b>挖掘失败</b><span>${esc(JSON.stringify(r).slice(0,300))}</span></div>`;status.textContent='失败';return;}
+  if(r.mode==='SINGLE_DAY_EXPLORATION'){out.innerHTML='<div class="panel-note">'+esc(r.note)+'</div><table><tr><th>因子</th><th>当日截面IC</th></tr>'+r.factors.map(f=>'<tr><td>'+esc(f.factor)+'</td><td>'+(f.rank_ic??'标签尚未成熟/缺数')+'</td></tr>').join('')+'</table>';status.textContent='单日探索完成';return;}
   const foldRows=(r.folds||[]).map(f=>f.skipped
-    ?`<tr><td>${f.test_day}</td><td colspan="4" class="muted">跳过：${esc(f.skipped)}</td></tr>`
+    ?`<tr><td>${f.test_day}</td><td colspan="4" class="muted">${f.skipped==='TRAIN_DAYS_INSUFFICIENT'?'跳过：隔离后训练日不足2天（正常保护）':esc(f.skipped)}</td></tr>`
     :`<tr><td>${f.test_day}</td><td class="cell-wrap">${f.factors.join(' + ')}</td><td>${f.train_ic}</td><td><b class="${f.test_ic>0?'green':'red'}">${f.test_ic}</b></td><td>${(f.train_days||[]).length} 个训练日</td></tr>`).join('');
   const candRows=(r.candidates||[]).map(c=>`<tr><td class="cell-wrap">${c.factors.join(' + ')}</td><td>${c.folds_n}</td><td>${c.mean_ic}</td><td>${c.pos_ratio}</td><td><span class="pill ${c.promotable?'green':'orange'}">${c.promotable?'可晋级':'pending'}</span></td></tr>`).join('');
   out.innerHTML=`<div class="section-title" style="margin-top:10px"><span>逐折结果</span></div>
@@ -1050,19 +1169,20 @@ async function doMine(){
 async function doFactor(){
   const out=$('#factorOut');
   out.innerHTML='<div class="empty compact">计算中…</div>';
-  const days=$('#factorP').value.split(',').map(x=>+x.trim()).filter(Boolean);
-  const r=await api('/api/research/evaluate',{expr:$('#factorExpr').value,days});
+  const days=researchDays('factorP'),expr=$('#factorExpr').value;
+  const r=await api('/api/research/evaluate',{expr,days});
+  if(!out.isConnected)return;
   if(r.error){out.innerHTML=`<div class="error-view"><b>评估失败</b><span>${esc(r.error)}</span></div>`;return;}
   const sm=r.summary||{};
   const dayRows=(r.days||[]).map(d=>{
-    const ic=d.ic!=null?d.ic:(d.summary&&d.summary.ic);
-    return `<tr><td>${d.p_day||d.day||''}</td><td>${d.n??d.coverage_n??'—'}</td><td><b class="${(ic??0)>0?'green':'red'}">${ic!=null?+ic.toFixed(4):'待核验'}</b></td><td class="cell-wrap">${d.note?esc(d.note):(d.missing_n?('缺失 '+d.missing_n):'')}</td></tr>`;
+    const ic=d.rank_ic_1d;
+    return `<tr><td>${d.p_day||d.day||''}</td><td>${d.n_labeled??'—'} / ${d.n??'—'}</td><td><b class="${(ic??0)>0?'green':'red'}">${ic!=null?+ic.toFixed(4):'待核验'}</b></td><td class="cell-wrap">${ic==null?'标签未成熟、样本不足或因子无有效差异':d.n_labeled<d.n?'部分样本尚无成熟标签':'已评估'}</td></tr>`;
   }).join('');
-  out.innerHTML=`<div class="kv">
-      <div class="row2"><span>因子公式</span><b>${esc($('#factorExpr').value)}</b></div>
-      <div class="row2"><span>多日汇总</span><b>${sm.ic!=null?('IC '+sm.ic):esc(JSON.stringify(sm).slice(0,120))}</b></div>
+  out.innerHTML=`<div class="research-metrics"><div><span>研究交易日</span><b>${r.days?.length||0}</b></div><div><span>有效 IC 交易日</span><b>${sm.ic_n??'—'}</b></div><div><span>平均 IC</span><b>${sm.ic_mean??'待核验'}</b></div><div><span>已标注样本（按日累计）</span><b>${(r.days||[]).reduce((sum,d)=>sum+(d.n_labeled||0),0)}</b></div></div><div class="kv">
+      <div class="row2"><span>因子公式</span><b>${esc(expr)}</b></div>
+      <div class="row2"><span>口径说明</span><span>${esc(sm.note||'按日截面相关性，不代表净策略收益')}</span></div>
     </div>
-    <div class="table-wrap"><table><tr><th>P 日</th><th>样本</th><th>IC</th><th>备注</th></tr>${dayRows||'<tr><td colspan="4" class="muted">无结果</td></tr>'}</table></div>`;
+    <div class="table-wrap"><table><tr><th>P 日</th><th>已标注 / 因子覆盖样本</th><th>IC</th><th>备注</th></tr>${dayRows||'<tr><td colspan="4" class="muted">无结果</td></tr>'}</table></div>`;
 }
 
 /* ================= Stargazer 助手 ================= */
@@ -1206,6 +1326,7 @@ document.querySelectorAll('#mainNav button').forEach(b=>b.onclick=()=>{
 });
 loadFactors().catch(()=>{});
 api('/api/tarot_status').then(ts=>{TAROT=ts.available;}).catch(()=>{});
+/* TRIAL_STARTUP */
 const _initPage=new URLSearchParams(location.search).get('page');
 go(_initPage&&document.querySelector(`#mainNav button[data-p="${_initPage}"]`)?_initPage:'overview');
 </script>

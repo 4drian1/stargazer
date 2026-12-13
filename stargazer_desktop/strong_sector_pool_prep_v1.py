@@ -101,63 +101,57 @@ def _strong_root():
     return ssw.root()
 
 
-# ---------------- 旧目录板块成员数（memoized，纯读，不用模糊匹配） ----------------
-_LEGACY_CONTEXT_CACHE = {}
+# ---------------- 旧目录板块成员数（后台只读归档） ----------------
+_LEGACY_LOCK = threading.Lock()
+_LEGACY_CACHE = dict(scope=None, rows={}, refresh_at=0, loading=False)
 
 
 def _legacy_member_map(names):
-    """一次性解析目录并解析全部请求的板块：{name: info}。
-    按目录文件 mtime 记忆化；歧义/缺失的板块返回 None 值，不借用模糊同名。"""
+    # Only display the archived catalog and its inspection date.
     try:
-        from sector_rule_scan import project_root, source_context, resolve_board
-        from zoneinfo import ZoneInfo
-        from datetime import datetime as _dt
-        project = project_root()
-        ctx = source_context(project, _dt.now(ZoneInfo('Asia/Shanghai')).isoformat())
-        cache_key = (str(ctx['catalog']), Path(ctx['catalog']).stat().st_mtime_ns)
-        cached = _LEGACY_CONTEXT_CACHE.get(cache_key)
-        if cached is None:
-            import pandas as pd
-            import re as _re
-            catalog = pd.read_parquet(ctx['catalog'])
-            aliases = {'pcb': 'PCB概念', 'cpo': '共封装光学(CPO)', '存储': '存储芯片', '煤炭': '煤炭概念'}
-            cached = {'catalog': catalog, 'aliases': aliases, 'data_date': str(ctx['P']),
-                      'resolve_board': resolve_board}
-            _LEGACY_CONTEXT_CACHE.clear()
-            _LEGACY_CONTEXT_CACHE[cache_key] = cached
+        import pandas as pd
+        from sector_rule_scan import project_root, resolve_board
+        ml = project_root()/'stargazer_ml/v5_hybrid'
+        meta = json.loads((ml/'risk_r0_v1/ths_full_concept_scope_20261017_v1.json').read_bytes())
+        catalog_path = ml/'opportunity_v2/o5_sector_lag/_upstream/stockdb_boards_snapshot.parquet'
+        catalog = pd.read_parquet(catalog_path if catalog_path.is_file() else Path(meta['source']))
+        inspected = datetime.fromisoformat(meta['inspected_at_utc']).astimezone(ZONE)
+        aliases = {'pcb': 'PCB概念', 'cpo': '共封装光学(CPO)', '存储': '存储芯片', '煤炭': '煤炭概念'}
         result = {}
         for name in names:
-            board, error = cached['resolve_board'](cached['catalog'],
-                                                   cached['aliases'].get(name.casefold(), name))
+            board, error = resolve_board(catalog, aliases.get(name.casefold(), name))
             if error is None:
-                codes = [str(c).zfill(6) for c in board.symbols]
-                result[name] = dict(member_count=len(codes), member_source=cached['data_date'],
-                                    member_provenance='LEGACY_CATALOG',
-                                    identity_index_code=str(board['code']))
-            else:
-                result[name] = None
+                result[name] = dict(member_count=len(board.symbols), member_source=inspected.strftime('%Y%m%d'),
+                                    member_provenance='LEGACY_CATALOG', identity_index_code=str(board['code']))
         return result
-    except Exception:
-        return {name: None for name in names}
+    except (OSError, ImportError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
 
 
 def _legacy_member_map_async(names):
-    """目录解析全程放后台线程（akshare/parquet 首次导入慢，绝不阻塞 GET）：
-    有缓存立即返回；无缓存先给 None（页面轮询后续自然填上），不阻塞接口。"""
-    keys = [k for k in _LEGACY_CONTEXT_CACHE if k != '_WARMING']
-    if keys:
-        return _legacy_member_map(names)  # 缓存命中快路径（同 mtime）
-    if '_WARMING' not in _LEGACY_CONTEXT_CACHE:
-        _LEGACY_CONTEXT_CACHE['_WARMING'] = True
+    """Page requests return cached results and leave disk I/O to one background thread."""
+    scope = tuple(names)
+    with _LEGACY_LOCK:
+        rows = {name: _LEGACY_CACHE['rows'].get(name) for name in scope}
+        if (_LEGACY_CACHE['loading'] or
+                (_LEGACY_CACHE['scope'] == scope and time.monotonic() < _LEGACY_CACHE['refresh_at'])):
+            return rows
+        _LEGACY_CACHE['loading'] = True
 
-        def warm():
-            try:
-                _legacy_member_map(list(names))
-            finally:
-                _LEGACY_CONTEXT_CACHE.pop('_WARMING', None)
+    def warm():
+        result = {}
+        try:
+            result = _legacy_member_map(scope)
+        finally:
+            with _LEGACY_LOCK:
+                _LEGACY_CACHE.update(scope=scope, rows=result, refresh_at=time.monotonic()+60, loading=False)
 
+    try:
         threading.Thread(target=warm, daemon=True, name='legacy-members-warm').start()
-    return {name: None for name in names}
+    except RuntimeError:
+        with _LEGACY_LOCK:
+            _LEGACY_CACHE['loading'] = False
+    return rows
 
 
 def _jobs_dir(create=True):
@@ -219,7 +213,7 @@ def manual_pool(day):
     if not jobs:
         return None
     latest = max(jobs, key=lambda job: (str(job.get('finished_at') or ''), str(job.get('job_id') or '')))
-    return _validated_pool(latest)
+    return _validated_pool(latest,published_members=True)
 
 
 def manual_runner(request):
@@ -288,7 +282,7 @@ def default_runner(request):
 
 # ---------------- 统一池校验器（提交/复用/查询共用） ----------------
 
-def pool_matches_job(pool, job):
+def pool_matches_job(pool, job, *, published_members=False):
     """数学缓存绑定校验：观察日/数据日、行情版本、规则版本、成员 SHA、
     行哈希、板块名单、盘前时序。不绑 UI/推送文案版本。"""
     import strong_sector_watch_v1 as ssw
@@ -311,7 +305,7 @@ def pool_matches_job(pool, job):
     # 成员版本三态一致：任务版本＝当前版本＝池内版本（任务缺绑定=None 时不得宣称有效；
     # 池内版本缺失/null/非 dict 一律拒绝复用和发布）
     job_versions = job.get('member_versions')
-    if job_versions != ssw.constituent_versions(job.get('boards') or []):
+    if not published_members and job_versions != ssw.constituent_versions(job.get('boards') or []):
         return False
     pool_versions = pool.get('constituent_versions')
     if not isinstance(pool_versions, dict):
@@ -321,7 +315,7 @@ def pool_matches_job(pool, job):
     return True
 
 
-def _validated_pool(job):
+def _validated_pool(job, *, published_members=False):
     """READY 复用前重新核验：字节 SHA + 统一校验器。"""
     if not job or not job.get('pool_file'):
         return None
@@ -335,7 +329,11 @@ def _validated_pool(job):
     if job.get('pool_sha256') and hashlib.sha256(raw).hexdigest() != job['pool_sha256']:
         return None
     pool = _read(path, None)
-    if not pool_matches_job(pool, job):
+    # READY and the saved full-file hash bind an already published membership.
+    # Current constituent downloads are inputs to the next publication.
+    trusted = (published_members and job.get('state')=='READY'
+               and job.get('pool_sha256')==hashlib.sha256(raw).hexdigest())
+    if not pool_matches_job(pool,job,published_members=trusted):
         return None
     return pool
 
@@ -871,7 +869,8 @@ def validated_existing_pool(boards, now=None):
             candidates.append((str(job.get('finished_at') or job.get('updated_at') or ''),
                                str(job.get('job_id') or ''), job))
     for _, _, job in sorted(candidates, reverse=True):
-        pool = _validated_pool(job)
+        current_session = int(job.get('observation_date') or 0)==int(now.strftime('%Y%m%d')) and now.hour<15
+        pool = _validated_pool(job,published_members=current_session)
         if pool is None:
             continue
         return dict(available=True, pool=pool, job=job,

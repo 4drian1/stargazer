@@ -83,7 +83,7 @@ TOOLS = [
         "name": "model_stock_analysis", "description": "查询个股真实Tarot/Pyxis同日绑定模型输出与风险上下文；未覆盖明确报告，零取数/不重训/不修改计划。个股分析优先调用。",
         "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "六位A股代码"}}, "required": ["code"]}}},
     {"type": "function", "function": {
-        "name": "model_stock_inference", "description": "明确要求模型分析时调用。已绑定则读同日证据；池外仅尝试单股冻结选股头新推理，Pyxis缺完整板块分钟上下文时保持未知；不修改计划。",
+        "name": "model_stock_inference", "description": "明确要求模型分析时调用。已绑定则读证据，明确请求风险模型时可独立启动同截止单股 Pyxis。分别说明 Tarot 准入、Pyxis 状态、截止、板块覆盖与232/266幅度；不修改计划。",
         "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "六位A股代码"},
             "model": {"type": "string", "enum": ["tarot", "pyxis", "both"], "description": "用户指定的模型；未指定时both"}}, "required": ["code"]}}},
     {"type": "function", "function": {
@@ -211,11 +211,7 @@ class Brain:
             self.last_plan_result=result
             return result
         if name == 'stock_golden_levels':
-            result=stock_golden_levels(**args)
-            from conversation_plans import remember
-            saved=remember(str(self.archive), getattr(self,'analysis_batch',str(len(self.messages))),result)
-            if saved: result=dict(result,analysis_id=saved['analysis_id'])
-            return result
+            return self._remember_golden(stock_golden_levels(**args))
         fn = {"stock_golden_levels": stock_golden_levels,
               "scan_sector_rules": services.scan_sector_rules,
               "model_stock_analysis": services.model_stock_analysis,
@@ -246,6 +242,11 @@ class Brain:
         if fn is None:
             return {"error": f"未知工具 {name}"}
         return fn(**args)
+
+    def _remember_golden(self, result):
+        from conversation_plans import remember
+        saved=remember(str(self.archive), getattr(self,'analysis_batch',str(len(self.messages))),result)
+        return dict(result,analysis_id=saved['analysis_id']) if saved else result
 
     def chat(self, user_input, on_tool=None):
         import chat_archive
@@ -286,9 +287,68 @@ class Brain:
                 self.messages.append({'role':'assistant','content':checked})
                 chat_archive.append(self.archive, [self.messages[-1]])
             return checked
-        wants_golden = bool(re.search(r'黄金|分割位|共振|节点|关注区', user_input))
+        wants_golden = bool(re.search(r'黄金|分割位|共振|节点|关注区|买点', user_input))
         codes = requested_analysis_codes(user_input) if asks_for_model(user_input) or wants_golden else []
         scope = model_scope(user_input)
+        from conversation_intent import plan_work
+        read_only_question = not (asks_for_sector_scan(user_input) or asks_for_plan(user_input)
+                                  or asks_for_portfolio(user_input) or plan_work(user_input))
+        from golden_stock_analysis import (golden_correction_targets, golden_question_targets,
+                                           render_stock_golden_map, resolve_golden_targets)
+        target = None
+        if read_only_question and not asks_for_model(user_input):
+            target = golden_question_targets(user_input)
+            if target is None and '打错了' in user_input:
+                previous = next((m['content'] for m in reversed(self.messages[:-1]) if m.get('role') == 'user'), '')
+                target = golden_correction_targets(user_input, previous)
+        if target is not None:
+            requests = resolve_golden_targets(target)
+            local_codes = list(dict.fromkeys(code for _, code in requests[:5] if code))
+            batch = {}
+            if len(local_codes)>1:
+                from golden_stock_analysis import stock_golden_maps
+                for code in local_codes:
+                    if on_tool:
+                        on_tool('stock_golden_levels',{'code':code})
+                batch = stock_golden_maps(local_codes)
+            parts = []
+            for label, code in requests[:5]:
+                if code is None:
+                    parts.append(f'**{label}**：本地证券目录未能唯一匹配，请提供六位股票代码。')
+                    continue
+                args = {'code':code}
+                if len(local_codes)>1:
+                    result = self._remember_golden(batch[code])
+                else:
+                    if on_tool:
+                        on_tool('stock_golden_levels',args)
+                    result = self._dispatch('stock_golden_levels',args)
+                reply = render_stock_golden_map(result,complete='地图' in user_input)
+                parts.append(reply if label==code else f'**{label}（{code}）**\n\n'+reply)
+            if len(requests)>5:
+                parts.append('本次查询前五只标的，其余可另发一条。')
+            reply = '\n\n'.join(parts)
+            self.messages.append({'role':'assistant','content':reply})
+            chat_archive.append(self.archive,[self.messages[-1]])
+            return reply
+        if len(codes) == 1 and read_only_question and (
+                (asks_for_model(user_input) and scope=='pyxis' and not wants_golden)
+                or (not asks_for_model(user_input) and re.search(r'黄金(?:分割位|分割地图|地图)|分割位|买点',user_input))):
+            args={'code':codes[0]}
+            name='model_stock_inference' if scope=='pyxis' else 'stock_golden_levels'
+            if name=='model_stock_inference':
+                args['model']='pyxis'
+            if on_tool:
+                on_tool(name,args)
+            result=self._dispatch(name,args)
+            if name=='model_stock_inference':
+                reply=services.render_pyxis_stock(result)
+            else:
+                from golden_stock_analysis import render_stock_golden_map
+                reply=render_stock_golden_map(result,complete='地图' in user_input)
+            self.messages.append({'role': 'assistant', 'content': reply})
+            chat_archive.append(self.archive, [self.messages[-1]])
+            return reply
         if codes:
             calls = []
             for code in codes:

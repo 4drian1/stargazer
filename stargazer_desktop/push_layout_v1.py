@@ -74,7 +74,7 @@ def half_hour(packet,previous=None):
     # A new date/plan is a new population; suppress unchanged state only within it.
     same=previous and previous.get('date')==str(cutoff)[:8] and previous.get('plan_id')==packet.get('plan_id')
     old=(previous or {}).get('states',{}) if same else {}
-    states={r['code']:{k:r.get(k) for k in ('status','votes','required_votes','level_lower','level_upper')} for r in rows}
+    states={r['code']:{k:r.get(k) for k in ('status','status_text','votes','required_votes','level_label','level_lower','level_upper')} for r in rows}
     changes=[r for r in rows if old.get(r['code'])!=states[r['code']]]
     header='【巡检 '+time+'】指标截止 '+time
     if packet.get('quote_asof'):header+=' | 报价 '+stamp(packet['quote_asof'])

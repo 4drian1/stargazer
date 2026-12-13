@@ -1,0 +1,40 @@
+{
+  "structure": {
+    "source": "chan_rule_replay_v11/structure.py",
+    "sha256": "e3c7802bd0e87468a85d2122d5ffcdd0a58bb0ba04c82ffe5ad16661c512517d"
+  },
+  "features": {
+    "source": "chan_rule_replay_v12/feature_candidates.py",
+    "sha256": "d90cce7ee76f0e02d3abed59aaba6774948a1a623356d006ee3a7f72926c3d78"
+  },
+  "ownership17": {
+    "source": "chan_rule_replay_v17/ownership_v17.py",
+    "sha256": "46587f21ec8d942a4bc9a878761fd43ff62b79aa2def9fa2011464154ccf9c70"
+  },
+  "ownership18": {
+    "source": "chan_rule_replay_v18/ownership_v18.py",
+    "sha256": "0b4528fa2ae3492a08105f7f439908eddd81335e13bc7781b6bbed4e10ec49f4"
+  },
+  "ownership19": {
+    "source": "chan_rule_replay_v19/ownership_v19.py",
+    "sha256": "057304e8d029524d602f48a9f08640ac90aa783b96e4869ddc1d619a4ecf4494"
+  },
+  "centers": {
+    "source": "chan_rule_replay_v16/centers_v16.py",
+    "sha256": "dec901a913331c69a13afdd35afbd1c5225d2fc0ee00609498903223485b094c"
+  },
+  "drawing": {
+    "source": "chan_rule_replay_v17\\drawing_v17.py",
+    "sha256": "fd827d8cfc2e16921b787617038d08c85e6b2bc090861b42ad3b7a1cc4283d49"
+  },
+  "chan_rule_replay_v14/centers.py": {
+    "sha256": "ce1f1e94ce9c074052dc6952b150b444a61968ec1beb8b59fa8e1ac41b41dd11"
+  },
+  "chan_rule_replay_v14/replay_v14.py": {
+    "sha256": "f9509cd8456d91d79ea4cb57be18345e76970ed04cc1131bc3cef6db8330dfb0"
+  },
+  "seed_and_first_fractal": {
+    "source": "chan_rule_replay_v13/segments.py",
+    "sha256": "337b0408551631122edf3558786efff97bfabe8b92bf57816874f1cb9228dc38"
+  }
+}

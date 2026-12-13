@@ -35,7 +35,7 @@ PROMPT=('你是Stargazer风险研判助手。只用computed_facts，沪指为主
     'sections为market/boards/leaders/holdings/plan五项简短中文字符串；'
     'focus_ids为至多六个黄金档位或共振带事实ID；supporting_ids/opposing_ids各至多十个ID，unknown_ids至多四十个ID，三组互斥；'
     'danger_signals与repair_signals为条件枚举数组，只能使用conditions中的key，各至多三项；'
-    'sections不得重写价格、日期、百分比或给出数字，数值与信号由代码渲染，可使用RSI6/RSI15。'
+    'sections不得重写价格、日期、百分比或其他数值。允许固定标识RSI6、RSI15、5分钟、15分钟、科创50、T+1；持仓段可列出已登记的证券代码。'
     'sections为纯文字判读，连计数也不得写入：如"跌超4家"必须写作"跌超阈值的家数"，'
     '"5只转弱"写作"多只转弱"；一切数量、计数、价位均由代码渲染。'
     'UNKNOWN/RESEARCH仅能归unknown_ids；TRIAL可作有限参考或因未验收归unknown_ids，须明确试运行且量能未核销，不能声称已验收；'
@@ -279,6 +279,59 @@ def overview_boards(now):
     return None, []
 
 
+def _board_quote_text(board):
+    leader = board.get('leader') or {}
+    name = board['name']
+    coverage = f"报价 {board.get('valid_count', 0)}/{board.get('pool_count', 0)} 只"
+    rate = board.get('mean_return')
+    if not board.get('valid_count') or not isinstance(rate, (int, float)):
+        return f'{name}强势池｜{coverage}，涨跌待核验'
+    bits = [f'平均涨跌 {rate:+.2%}', f"上涨 {board.get('up_count', 0)} 只", coverage]
+    if leader.get('name') or leader.get('code'):
+        label = leader.get('name') or leader['code']
+        change = leader.get('return_value')
+        bits.append(f'池内相对领先 {label}' + (f' {change:+.2%}' if isinstance(change, (int, float)) else ''))
+    return f'{name}强势池｜' + '，'.join(bits)
+
+
+def _fact_text(fact):
+    board = fact.get('value')
+    if isinstance(board, dict) and {'name', 'pool_count', 'drop4_count'} <= board.keys():
+        return _board_quote_text(board)
+    return fact['text']
+
+
+def overview_text(result):
+    """Project older stored reports as readable board rows."""
+    text = result.get('text')
+    if not isinstance(text, str):
+        return text
+    for key, fact in (result.get('computed_facts') or {}).items():
+        if key.startswith('sector.watch.') and fact.get('text'):
+            text = text.replace(fact['text'], _fact_text(fact))
+    return text
+
+
+def overview_explanation(result):
+    if result.get('status') == 'READY':
+        return str(((result.get('analysis') or {}).get('sections') or {}).get('market') or '')[:120]
+    if result.get('status') not in ('AI_FAILED', 'AI_ATTEMPT_RESERVED'):
+        return ''
+    facts = result.get('computed_facts') or {}
+    quotes = []
+    for key, label in (('sse', '沪指'), ('szse', '深证成指'), ('cyb', '创业板指')):
+        fact = facts.get('market.' + key, {})
+        value = fact.get('value')
+        if fact.get('status') == 'KNOWN' and type(value) in (int, float):
+            quotes.append(f'{label} {value:+.2%}')
+    if not quotes:
+        return '模型研判待核验。当前可用事实见详情。'
+    detail = '本地指数报价：' + '，'.join(quotes) + '。'
+    if facts.get('index.sse.repair', {}).get('status') != 'KNOWN':
+        detail += '沪指分钟修复待核验。'
+    return detail + '模型研判待核验。'
+
+
 def _board_quote_facts(cutoff):
     facts = {}
     try:
@@ -287,7 +340,7 @@ def _board_quote_facts(cutoff):
         if -120<=age<=360:
             for board in packet.get('boards',[]):
                 facts['sector.watch.'+board['name']]=dict(asof=packet['asof'],observed_at=packet['asof'],bar_cutoff=cutoff,evidence_kind='QUOTE_SNAPSHOT',
-                    status='KNOWN',value=board,text=board['name']+'冻结强势池报价观察：'+json.dumps(board,ensure_ascii=False)+'；并非全板块龙头认定')
+                    status='KNOWN',value=board,text=_board_quote_text(board))
     except (OSError,ValueError,KeyError):pass
     return facts
 
@@ -363,10 +416,18 @@ def qualify_focus(value,facts):
 def validate(value,facts,cutoff):
     if type(value.get('asof')) is not int or value['asof']!=cutoff or value.get('bias') not in ('REPAIR_BIAS','DOWNSIDE_BIAS','MIXED','UNKNOWN'):
         raise ValueError('OUTLOOK_TIME_OR_BIAS')
-    sections=value.get('sections') or {}
+    sections=value.get('sections')
+    if not isinstance(sections, dict):
+        raise ValueError('OUTLOOK_SECTION_INVALID')
     for key in ('market','boards','leaders','holdings','plan'):
         text=sections.get(key)
-        if not isinstance(text,str) or not text.strip() or len(text)>400 or re.search(r'\d',re.sub(r'RSI\s*(6|15)','RSI',text,flags=re.I)):
+        if not isinstance(text, str) or not text.strip() or len(text)>400:
+            raise ValueError('OUTLOOK_SECTION_INVALID')
+        prose=re.sub(r'(?<![\d.])(?:RSI\s*(?:6|15)|(?:5|15)分钟|科创50|T\+1)(?![\d.%％])', '', text, flags=re.I)
+        if key == 'holdings':
+            for code in (fact_id.split('.')[0] for fact_id in facts if re.fullmatch(r'\d{6}\.holding', fact_id)):
+                prose=re.sub(r'(?<=[：:、（(])\s*'+code+r'(?![\d.%％万亿元点])', '', prose)
+        if re.search(r'\d', prose):
             raise ValueError('OUTLOOK_SECTION_INVALID')
     used=set()
     for group in ('supporting_ids','opposing_ids','unknown_ids'):
@@ -392,7 +453,7 @@ def validate(value,facts,cutoff):
     lines += ['关注位置：'+facts[k]['text'] for k in focus]
     lines += ['危险条件：'+CONDITIONS[k] for k in value['danger_signals']]
     lines += ['修复条件：'+CONDITIONS[k] for k in value['repair_signals']]
-    lines += ['行情快照：'+f['text'] for f in facts.values() if f.get('evidence_kind')=='QUOTE_SNAPSHOT']
+    lines += ['行情快照：'+_fact_text(f) for f in facts.values() if f.get('evidence_kind')=='QUOTE_SNAPSHOT']
     lines += ['试运行新风险：'+f['text'] for f in facts.values() if f['status']=='TRIAL']
     lines += ['计划进度：'+f['text'] for k,f in facts.items() if k.endswith('.progress')]
     for key in facts:
@@ -447,7 +508,7 @@ def with_local_failure(result):
         repair=facts.get('index.'+name+'.repair',{})
         if repair.get('status')=='KNOWN':
             lines.append(repair['text']);shown.add('index.'+name+'.repair')
-    known=[f['text'] for k,f in sorted(facts.items())
+    known=[_fact_text(f) for k,f in sorted(facts.items())
            if f.get('status')=='KNOWN' and f.get('text') and k not in shown]
     if known:
         lines.append('本地事实（程序逐条读取，非AI研判）：')

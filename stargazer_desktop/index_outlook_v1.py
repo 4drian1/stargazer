@@ -8,10 +8,10 @@ NAMES={'sse':'沪指','szse':'深证成指','cyb':'创业板'}
 OVERVIEW_INDICES = (('sse', '沪指'), ('szse', '深证成指'), ('cyb', '创业板指'))
 
 
-def nearby_levels(name, short, price):
+def nearby_levels(name, short, price, *, touching_is_support=True):
     nearby = dict(upper=None, lower=None, following=None)
     if isinstance(price, (int, float)) and isfinite(price) and price > 0:
-        below = [node for node in reversed(short) if node <= price]
+        below = [node for node in reversed(short) if node < price or (touching_is_support and node == price)]
         if below:
             nearby['lower'] = below[0]
             target_gap = 20 if name == 'sse' else price * (20 / 3639)
@@ -80,7 +80,12 @@ def overview_cards(facts, cutoff, *, overlay=None, overlay_cutoff=None, fixed=No
                           lower=lower, following=following, danger=danger))
         if fixed is not None:
             saved = fixed.get(name) or {}
-            cards[-1].update(nearby=saved.get('nearby') or nearby_levels(name, [], None),
+            legacy = saved.get('nearby') or {}
+            nodes = saved.get('short_wave_levels') or sorted({n for n in legacy.values() if n is not None})
+            display_price = price if price is not None else saved.get('close')
+            displayed = nearby_levels(name, nodes, round(display_price, 2) if display_price is not None else None,
+                                      touching_is_support=False)
+            cards[-1].update(nearby=displayed,
                              map_time=saved.get('asof'), map_note='等待盘后黄金位' if not saved else None)
             if saved:
                 quote_time = cards[-1]['price_time']

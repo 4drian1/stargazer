@@ -11,10 +11,14 @@ import struct
 from datetime import datetime
 from pathlib import Path
 
-STEMS = {'SSE': 'sh999999', 'SZSE': 'sz399001', 'CYB': 'sz399006'}
+STEMS = {'SSE': 'sh999999', 'SZSE': 'sz399001', 'CYB': 'sz399006','STAR50':'sh000688'}
 
 
 def index_daily(symbol, last_n=120, vipdoc_root=None):
+    from full.market_data import get_provider
+    if vipdoc_root is None and (get_provider().name!='tdx' or getattr(get_provider(),'config',{}).get('tdx_history_path')):
+        rows=get_provider().daily_rows(symbol,last_n,99999999)
+        return [dict(r,ts=r['date']) for r in rows],0
     from full.vipdoc_reader import vipdoc_root as _root
     stem = STEMS.get(str(symbol).upper())
     if not stem:
@@ -45,6 +49,11 @@ def index_daily(symbol, last_n=120, vipdoc_root=None):
 
 
 def index_minute(symbol, last_n=120, vipdoc_root=None, now=None):
+    from full.market_data import get_provider
+    if vipdoc_root is None and get_provider().name!='tdx':
+        from full.strong_pool import ZONE
+        cutoff=int((now or datetime.now(ZONE)).strftime('%Y%m%d%H%M%S'))
+        return get_provider().minute_history(symbol,cutoff)[-last_n:],0
     from full.vipdoc_reader import vipdoc_root as default_root
     from full.strong_pool import ZONE
     from tdx_native_reader_v1 import grid_5min, parse_lc5, row_values_ok

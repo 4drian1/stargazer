@@ -71,6 +71,39 @@ def _code_of(path: Path):
 STOCK_PREFIX = ('sh60', 'sh68', 'sz00', 'sz30', 'bj')
 
 
+def _stock_daily_files(files):
+    grouped = {}
+    for file in files:
+        if file.stem.startswith(STOCK_PREFIX):
+            grouped.setdefault(_code_of(file), []).append(file)
+    return grouped
+
+
+def _read_daily_files(files, src):
+    if len(files) == 1:
+        records = list(_iter_day(files[0]))
+        if any(first[0] >= second[0] for first, second in zip(records, records[1:])):
+            raise ValueError('TDX_DAY_ORDER_OR_DUPLICATE')
+        return records, None
+    by_date = {}
+    for file in files:
+        previous = 0
+        for record in _iter_day(file):
+            day = record[0]
+            if day <= previous:
+                raise ValueError('TDX_DAY_ORDER_OR_DUPLICATE')
+            previous = day
+            if day not in by_date:
+                by_date[day] = (record, file)
+                continue
+            existing, original = by_date[day]
+            if record[1:7] != existing[1:7]:
+                return [], dict(date=day, src=list(record[1:7]), other=list(existing[1:7]),
+                                changed_field='OHLC_OR_ACTIVITY',
+                                files=[str(p.relative_to(src)) for p in (original, file)])
+    return [by_date[day][0] for day in sorted(by_date)], None
+
+
 def _snap_daily_index(snap_dir: Path):
     """{code: (last_date, rows)} 来自当前快照。"""
     p = snap_dir / 'daily.json.gz'
@@ -105,8 +138,9 @@ def swap_snapshot(staging: Path, snap_dir: Path):
 
 
 def scan(src: Path, snap_dir: Path):
+    src = Path(src)
     snap_dir = Path(snap_dir)
-    files = _find_files(Path(src))
+    files = _find_files(src)
     snap_idx = _snap_daily_index(Path(snap_dir))
     snap_rows = {}
     dp = Path(snap_dir) / 'daily.json.gz'
@@ -118,64 +152,53 @@ def scan(src: Path, snap_dir: Path):
         del d0
     entries = []
     for f in files['day']:
-        code = _code_of(f)
-        stem = f.stem
-        if not any(stem.startswith(p) for p in STOCK_PREFIX):
-            entries.append(dict(code=code, file=f.name, status='OUT_OF_SCOPE',
+        if not f.stem.startswith(STOCK_PREFIX):
+            entries.append(dict(code=_code_of(f), file=f.name, status='OUT_OF_SCOPE',
                                 note='非股票代码（指数/板块/基金），不进入选股快照'))
-            continue
+    for code, sources in _stock_daily_files(files['day']).items():
+        file = sources[0].name
         try:
-            dates = _day_dates(f)
-        except Exception as exc:
-            entries.append(dict(code=code, file=f.name, status='ERROR',
+            records, conflict = _read_daily_files(sources, src)
+        except (OSError, ValueError, struct.error) as exc:
+            entries.append(dict(code=code, file=file, status='ERROR',
                                 error=str(exc)[:80]))
             continue
+        if conflict:
+            entries.append(dict(code=code, file=file, status='CONFLICT', conflict=conflict))
+            continue
+        dates = [record[0] for record in records]
         if not dates:
             continue
         last, n = dates[-1], len(dates)
         snap_last, snap_n = snap_idx.get(code, (None, 0))
+        rows_pack=snap_rows.get(code)
+        have={r[ri0]:r for r in rows_pack[1]} if rows_pack else {}
+        missing=[day for day in dates if day not in have]
         if snap_last is None:
             status = 'NEW_CODE'
+        elif missing:
+            status = 'NEW_DATE'
         elif last == snap_last:
             status = 'DUPLICATE'
-        elif last > snap_last:
-            status = 'NEW_DATE'
         else:
             status = 'OLDER_IGNORED'
         conflict = None
-        if snap_last:
-            # 重叠区校验：取 min(源末日, 快照末日) 的重叠日比 OHLC（抬高历史价也能发现）
-            cmp_date = min(last, snap_last)
-            raw = f.read_bytes()
-            hit_rec = None
-            for rec in struct.iter_unpack(DAY_STRUCT, raw):
-                if rec[0] == cmp_date:
-                    hit_rec = rec
+        if rows_pack:
+            cols=rows_pack[0]
+            indices=[cols.index(k) for k in ('open','high','low','close')]
+            for rec in records:
+                r=have.get(rec[0])
+                if r is None:continue
+                src_ohlc=list(rec[1:5])
+                snap_ohlc=[round(r[i]*100) for i in indices]
+                if src_ohlc!=snap_ohlc:
+                    conflict=dict(date=rec[0],src=src_ohlc,snap=snap_ohlc,changed_field='OHLC_ANY')
+                    status='CONFLICT'
                     break
-            if hit_rec is None:
-                cmp_date = last
-                hit_rec = struct.unpack(DAY_STRUCT, raw[-32:])
-            rows_pack = snap_rows.get(code)
-            if rows_pack:
-                cols, rows = rows_pack
-                ri = cols.index('date')
-                hit = [r for r in rows if r[ri] == cmp_date]
-                if hit:
-                    oi, hi, li, ci = cols.index('open'), cols.index('high'), \
-                        cols.index('low'), cols.index('close')
-                    r = hit[-1]
-                    src_ohlc = [hit_rec[1], hit_rec[2], hit_rec[3], hit_rec[4]]
-                    snap_ohlc = [round(r[oi] * 100), round(r[hi] * 100),
-                                 round(r[li] * 100), round(r[ci] * 100)]
-                    if any(abs(a - b) > 1 for a, b in zip(src_ohlc, snap_ohlc)):
-                        conflict = dict(date=int(cmp_date),
-                                        src=src_ohlc, snap=snap_ohlc,
-                                        changed_field='OHLC_ANY')
-                        status = 'CONFLICT'
-        entries.append(dict(code=code, file=f.name, status=status,
+        entries.append(dict(code=code, file=file, status=status,
                             src_last=last, src_rows=n,
                             snap_last=snap_last, snap_rows=snap_n,
-                            conflict=conflict))
+                            conflict=conflict,missing_dates=len(missing)))
     return dict(entries=entries,
                 summary=_summarize(entries),
                 lc5_files=len(files['lc5']))
@@ -225,10 +248,14 @@ def import_daily(src: Path, snap_dir: Path, rule_ref='strong_pullback@v1', *, in
     rep = scan(src, snap_dir)
     conflicts = [e for e in rep['entries'] if e['status'] == 'CONFLICT']
     if conflicts:
+        first = conflicts[0]
         return dict(ok=False, status='CONFLICT_REFUSED',
                     conflicts=[dict(code=e['code'], **(e['conflict'] or {}))
                                for e in conflicts[:20]],
-                    note='价格冲突默认拒绝导入；核对来源后重试，旧快照保留')
+                    note=f"{first['code']} {first['conflict']['date']} 日线数据冲突，请核对来源，旧快照保留")
+    errors=[e for e in rep['entries'] if e['status']=='ERROR']
+    if errors:
+        return dict(ok=False,status='INVALID_SOURCE',errors=errors[:20],note='源日线格式异常，旧快照保留')
     updates = [e for e in rep['entries'] if e['status'] in ('NEW_DATE', 'NEW_CODE')]
     has_lc5 = include_minutes and bool(_find_files(Path(src))['lc5'])
     if not updates and not has_lc5:
@@ -272,31 +299,49 @@ def _apply_daily(staging: Path, src: Path, updates):
                                   ('date', 'open', 'high', 'low', 'close',
                                    'volume', 'amount'))
     files = _find_files(src)
-    by_code = {_code_of(f): f for f in files['day']}
+    by_code = _stock_daily_files(files['day'])
     for e in updates:
-        f = by_code.get(e['code'])
-        if f is None:
-            continue
+        code = e['code']
+        sources = by_code.get(code)
+        if not sources:
+            raise ValueError(f'{code} 日线文件在导入时已移除')
+        records, conflict = _read_daily_files(sources, src)
+        if conflict:
+            raise ValueError(f"{code} {conflict['date']} 日线文件在导入时发生冲突")
         rows = d['codes'].setdefault(e['code'], [])
         have = {r[di] for r in rows}
-        prev_close = rows[-1][ci] if rows else None
-        for rec in _iter_day(f):
+        previous_last=rows[-1][di] if rows else None
+        original_last=list(rows[-1]) if rows else None
+        added=set()
+        for rec in records:
             date, o, h, l, c, amount, vol, _r = rec
-            if date in have or date <= (e.get('snap_last') or 0):
+            if date in have:
                 continue
             o, h, l, c = o / 100.0, h / 100.0, l / 100.0, c / 100.0
-            if not (o > 0 and h >= max(o, c) and l <= min(o, c)):
+            import math
+            from datetime import datetime
+            datetime.strptime(str(date),'%Y%m%d')
+            if not (min(o,h,l,c)>0 and h>=max(o,c) and l<=min(o,c) and math.isfinite(amount) and amount>=0):
                 raise ValueError('BAD_OHLC %s %s' % (e['code'], date))
-            rows.append([date, round(o, 3), round(h, 3), round(l, 3), round(c, 3),
-                         int(vol), float(amount),
-                         prev_close if prev_close else None,
-                         round(c / prev_close - 1, 5) if prev_close else None,
-                         rows[-1][cols.index('is_st')] if rows else 0,
-                         rows[-1][cols.index('float_mv')] if rows else None,
-                         1.0])
+            values=dict(date=date,open=round(o,3),high=round(h,3),low=round(l,3),close=round(c,3),
+                        volume=int(vol),amount=float(amount),qfq_factor=1.0,adj_factor=1.0)
+            for field in ('is_st','float_mv'):
+                if field in cols:
+                    values[field]=original_last[cols.index(field)] if original_last and date>previous_last else None
+            rows.append([values.get(field) for field in cols])
             have.add(date)
-            prev_close = c
+            added.add(date)
         rows.sort(key=lambda r: r[di])
+        prev_close=None
+        previous_day=None
+        for row in rows:
+            if row[di] in added or previous_day in added:
+                for field in ('pre_close','prev_close'):
+                    if field in cols:row[cols.index(field)]=prev_close
+                if 'pct_chg' in cols:
+                    row[cols.index('pct_chg')]=round(row[ci]/prev_close-1,5) if prev_close else None
+            prev_close=row[ci]
+            previous_day=row[di]
     daily_p.write_bytes(gzip.compress(
         json.dumps(d, ensure_ascii=False, separators=(',', ':')).encode(), mtime=0))
 

@@ -16,6 +16,7 @@ URL = 'https://q.10jqka.com.cn/thshy/detail/code/881274/'
 SEED = Path(__file__).with_name('ths_industry_source_seed_v1.json.gz')
 MAX_RESPONSE = 512 * 1024
 SUPPORTED = 'ths:881274'
+RANK_URL = 'https://d.10jqka.com.cn/v2/blockrank/{}/199112/d1000.js'
 
 
 def _text(value):
@@ -61,11 +62,38 @@ def parse_page(raw, item=None):
                 raw_gzip_b64=base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii'))
 
 
+def parse_rank(raw, item):
+    if len(raw) > MAX_RESPONSE:
+        raise ValueError('THS_RESPONSE_TOO_LARGE')
+    code = item['index_code']
+    wrapper = re.fullmatch(r'quotebridge_v2_blockrank_' + re.escape(code) +
+                           r'_199112_d1000\s*\((.*)\)\s*;?\s*', decode(raw), re.S)
+    if not wrapper:
+        raise ValueError('THS_BOARD_RESPONSE_IDENTITY_MISMATCH')
+    payload = json.loads(wrapper[1])
+    board = payload['block']
+    if board['name'].casefold() != item['name'].casefold():
+        raise ValueError('THS_BOARD_IDENTITY_MISMATCH')
+    count = board['subcodeCount']
+    members = [row['5'] for row in payload['items']]
+    if (type(count) is not int or count <= 0 or count != len(members) or
+            len(set(members)) != count or any(not re.fullmatch(r'\d{6}', code) for code in members)):
+        raise ValueError('THS_CONSTITUENT_COUNT_MISMATCH')
+    return dict(members=members,total=count,source_key=item['key'],complete=True,
+                source_url=RANK_URL.format(code),completeness='OFFICIAL_SUBCODE_COUNT_VERIFIED',
+                raw_sha256=hashlib.sha256(raw).hexdigest(),
+                raw_gzip_b64=base64.b64encode(gzip.compress(raw,mtime=0)).decode('ascii'))
+
+
 class Transport:
     def fetch_page(self, item, page):
         if page != 0:
             raise ValueError('THS_SOURCE_NOT_SUPPORTED')
-        return parse_page(read_public(detail_url(item['type'], item['web_id'])), item)
+        from ths_board_kline_v1 import _get
+        try:
+            return parse_rank(_get(RANK_URL.format(item['index_code']),tries=2),item)
+        except (OSError, ValueError, KeyError):
+            return parse_page(read_public(detail_url(item['type'], item['web_id'])),item)
 
 
 class _SeedTransport:
